@@ -5,7 +5,12 @@ from typing import Any
 
 
 def should_exclude_post(post: dict, _config: dict | None = None) -> tuple[bool, str]:
-    if _is_video_post(post):
+    # A mixed post can still contribute its original pictures to a long image.
+    # Do not confuse a video cover/link thumbnail with a standalone picture.
+    pictures = post.get("standalone_image_count")
+    if pictures is None:
+        pictures = post.get("image_count") or bool(post.get("original_image_urls"))
+    if _is_video_post(post) and not pictures:
         return True, "视频帖"
     content = _clean_text(str(post.get("content") or ""))
     if _is_summary_post(content):
@@ -29,19 +34,12 @@ def _is_summary_post(content: str) -> bool:
     raw = _clean_text(content)
     if not raw:
         return False
+    # Only explicit roundup/navigation titles, not ordinary words inside an
+    # original work (e.g. a comic collection or an external article link).
     patterns = [
-        r"二创精选",
-        r"本周精选",
-        r"周报",
-        r"汇总",
-        r"合集",
-        r"索引",
-        r"导航",
-        r"整理了",
-        r"发布在.?b站",
-        r"前往观赏",
-        r"网页链接",
-        r"文章在该链接",
+        r"^(?:【|\[)?(?:warma超话|沃玛超话|超话)?\s*(?:第[\d一二三四五六七八九十]+期\s*)?(?:二创精选|本周精选|周报)(?:\b|[\s】\]：:第内容汇总]|$)",
+        r"^(?:【|\[)?(?:作品|超话|活动)?(?:导航|索引)(?:[\s】\]：:索引导航]|$)",
+        r"^(?:【|\[)?(?:本周|本月|超话)(?:作品|内容|二创)?(?:汇总|合集)",
     ]
     return any(re.search(pattern, raw, flags=re.I) for pattern in patterns)
 

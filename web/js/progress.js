@@ -40,6 +40,12 @@ window.WeiboProgress = {
       const status = job?.status || "";
       ui.statusPill.className = `status-pill ${status}`;
       ui.statusPill.textContent = statusText(status);
+      if (status === "completed" && job?.result?.birthday_review) {
+        ui.statusPill.textContent = "已采集 · 待审核";
+      }
+      if (status === "completed" && job?.result?.activity_coverage?.status === "needs_review") {
+        ui.statusPill.textContent = "已导出 · 待补抓/复核";
+      }
       ui.jobMeta.textContent = job
         ? `${job.stage_label || statusText(status)} / ${job.progress?.message || job.updated_at || ""}`
         : "等待启动";
@@ -298,6 +304,7 @@ window.WeiboProgress = {
       const exporting = status === "exporting";
       const hasStarted = Boolean(job);
       const maxPages = Math.max(1, Number(fields.maxPages.value || 80));
+      const unlimited = ["monthly", "activity", "birthday"].includes(job?.report_mode || fields.reportMode?.value);
       const latestPage = lastNumber(messages, /抓取第\s+(\d+)\s+页/);
       const latestCrawlDetail =
         lastMatchingMessage(messages, /已连续5页无时间窗口命中帖子/) ||
@@ -353,20 +360,24 @@ window.WeiboProgress = {
           hasStarted ? "配置已读取，任务线程已启动" : "填写参数后开始任务",
           hasStarted ? 100 : 0,
           hasStarted ? "done" : "pending",
-          "阶段 1/7",
+          "准备",
         ),
       ];
 
       if (hasStarted) {
-        const crawlPercent = crawlFinished ? 100 : clamp((latestPage / maxPages) * 86 + 8, 8, 96);
+        const crawlPercent = crawlFinished
+          ? 100
+          : unlimited
+            ? clamp(8 + latestPage * 2, 8, 94)
+            : clamp((latestPage / maxPages) * 86 + 8, 8, 96);
         steps.push(
           progressStep(
             "crawl",
             "抓取帖子数据",
-            latestCrawlDetail || (latestPage ? `正在读取第 ${latestPage} 页，最多 ${maxPages} 页` : "连接超话页面并读取帖子"),
+            latestCrawlDetail || (latestPage ? (unlimited ? `正在读取第 ${latestPage} 页，连续 5 页无窗口内帖子后停止` : `正在读取第 ${latestPage} 页，最多 ${maxPages} 页`) : "连接超话页面并读取帖子"),
             crawlPercent,
             crawlFinished ? "done" : "active",
-            latestPage ? `第 ${latestPage}/${maxPages} 页` : "阶段 2/7",
+            latestPage ? (unlimited ? `第 ${latestPage} 页` : `第 ${latestPage}/${maxPages} 页`) : "等待翻页",
           ),
         );
       }
@@ -425,7 +436,7 @@ window.WeiboProgress = {
                 : "等待人工确认",
             hasSelectionDone || exporting || completed ? 100 : selectionReady ? 62 : 0,
             hasSelectionDone || exporting || completed ? "done" : selectionReady ? "waiting" : "pending",
-            selectionReady ? `${getSelectedCount(job)}/${job?.required_pick_count || 0} 已选` : "阶段 5/7",
+            selectionReady ? `${getSelectedCount(job)}/${job?.required_pick_count || 0} 已选` : "待人工选择",
           ),
         );
       }
@@ -443,7 +454,7 @@ window.WeiboProgress = {
                 : "等待图片下载",
             percent,
             completed || hasExportFiles || imageDownloadDone ? "done" : "active",
-            downloadProgress ? `${downloadProgress.current}/${downloadProgress.total} 帖` : "阶段 6/7",
+            downloadProgress ? `${downloadProgress.current}/${downloadProgress.total} 帖` : "待下载",
           ),
         );
       }
@@ -498,7 +509,7 @@ window.WeiboProgress = {
       if (messages.some((message) => message.includes("补全帖子正文"))) {
         return { progress: 28, detail: "正在补全长文与被截断正文", meta: "正文校正" };
       }
-      return { progress: 18, detail: "清洗帖子内容并准备评分", meta: "阶段 3/7" };
+      return { progress: 18, detail: "清洗帖子内容并准备评分", meta: "候选准备" };
     }
 
     function progressStep(id, title, detail, progress, state, meta = "") {

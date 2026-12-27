@@ -8,6 +8,7 @@ from pathlib import Path
 
 import core.history as history
 from core.cache import CACHE_ROOT_ENV, CacheStore
+from core.resume import prepare_resume
 from tests.helpers import assert_no_sensitive_fields
 
 
@@ -39,6 +40,27 @@ class HistoryStoreTests(unittest.TestCase):
         loaded = history.load_history()
         self.assertEqual(loaded["items"], [])
         self.assertTrue(history.HISTORY_PATH.with_name("weibo_stats_history.broken.json").exists())
+
+    def test_duplicate_issue_is_weekly_only(self):
+        rows = [dict(run_id=mode, super_topic_id="100808abc", issue="6", report_mode=mode)
+                for mode in ("monthly", "activity", "birthday")]
+        history.save_history({"items": rows})
+        self.assertIsNone(history.find_history_duplicate("100808abc", "6"))
+        self.assertTrue(all(not row["issue"] for row in history.get_history_items()))
+
+    def test_resume_restores_explicit_weekly_issue_from_project_cache(self) -> None:
+        run_dir = Path(self.tmp.name) / "output" / "20260512_010101"
+        run_dir.mkdir(parents=True)
+        store = CacheStore(run_dir)
+        store.write_stage("run_config", {
+            "super_topic": "100808abc", "report_mode": "weekly", "issue": "209",
+            "window_start": "2026-05-01 04:00", "window_end": "2026-05-08 04:00",
+        })
+        store.write_stage("posts_raw", [{"post_id": "1"}])
+        (run_dir / "cache").mkdir()  # empty legacy directory should not hide this run
+        config, plan = prepare_resume(run_dir, {"run_id": run_dir.name, "cookie": "fixture"})
+        self.assertEqual(config.issue, "209")
+        self.assertEqual(plan.stage, "posts_raw")
 
     def test_add_and_remove_history_item_from_manifest(self) -> None:
         run_dir = Path(self.tmp.name) / "output" / "20260512_010101"

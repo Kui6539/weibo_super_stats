@@ -6,27 +6,36 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
+from core.run_guard import reserve_runs
 from core.cache import CacheStore, read_manifest, sanitize_for_cache
 from core.errors import ReexportCacheMissingError, ReexportError
 from export.context import ExportContext
-from export.csv_exporter import export_posts_csv
-from export.docx_exporter import export_docx, export_weekly_report_sum_docx
-from export.excel_exporter import export_excel
+from export.activity_exporter import export_activity_package
+from export.docx_exporter import export_weekly_report_sum_docx
 from export.image_report import export_image_report
-from export.manifest import build_manifest, write_manifest
-from export.markdown_exporter import export_weekly_report_md
-from export.summary_exporter import analyze_active_period, build_summary, write_summary_txt
-from export.weibo_body_exporter import export_weibo_body
+from export.manifest import build_manifest, finish_report, manifest_to_result as _manifest_to_result
+from export.scheduler import generate_reports
+from core.formats import normalize_export_types as _normalize_export_types, DEFAULT_EXPORT_TYPES as DEFAULT_EXPORT_TYPES
+from export.summary_exporter import analyze_active_period, build_summary
 from modules.comments.ranking import build_comment_leaderboards
-from modules.topic import build_report_title, format_report_title_with_issue, normalize_report_title
-
-DEFAULT_EXPORT_TYPES = {"markdown", "docx", "excel", "csv", "summary", "weibo_body", "long_images"}
+from modules.comments.selection import apply_comment_selection
+from modules.activity_rules import ACTIVITY_REPORT_MODE
+from modules.topic import format_report_title_with_issue, publication_title, weekly_issue_from_config
+from modules.text_cleaning import clean_post_text
+from modules.images.media_policy import sanitize_still_media, filter_image_manifest
 
 
 def reexport_from_cache(
     run_dir: Path,
     selected_post_ids: list[str] | None = None,
     export_types: list[str] | None = None,
+) -> dict[str, Any]:
+    with reserve_runs(run_dir):
+        return _reexport_from_cache(run_dir, selected_post_ids, export_types)
+
+
+def _reexport_from_cache(
+    run_dir: Path, selected_post_ids: list[str] | None, export_types: list[str] | None
 ) -> dict[str, Any]:
     store = CacheStore(run_dir)
     ok, missing = store.has_required_for_reexport()
@@ -36,17 +45,23 @@ def reexport_from_cache(
             f"缺少：{', '.join(missing)}。请重新执行一次完整任务，或选择包含完整 cache 的运行目录。",
         )
 
+    run_config = store.read_stage("run_config") or {}
     posts_all = store.read_stage("posts_scored")
     if not posts_all:
         posts_all = store.read_stage("posts_hydrated")
-    if not isinstance(posts_all, list) or not posts_all:
+    if not isinstance(posts_all, list) or (not posts_all and run_config.get("report_mode") != ACTIVITY_REPORT_MODE):
         raise ReexportError("帖子缓存为空，无法重新生成报告", "请重新执行一次完整任务。")
 
+    if str(run_config.get("report_mode") or "") == ACTIVITY_REPORT_MODE:
+        return _reexport_activity(run_dir, store, posts_all, run_config)
     selected_posts = _resolve_selected_posts(store, posts_all, selected_post_ids)
-    run_config = store.read_stage("run_config") or {}
     community_stats = store.read_stage("community_stats") or {}
     images_manifest = store.read_stage("images_manifest") or {}
+    images_manifest = filter_image_manifest(selected_posts, images_manifest)
     selected_posts = _restore_image_paths_from_manifest(run_dir, selected_posts, images_manifest)
+    for post in selected_posts:
+        post["content"] = clean_post_text(post.get("content"), post.get("raw_content"))
+        sanitize_still_media(post)
     warnings = []
     warnings.extend(list(community_stats.get("warnings") or [])) if isinstance(community_stats, dict) else None
     warnings.extend(_collect_missing_image_warnings(run_dir, selected_posts))
@@ -55,6 +70,10 @@ def reexport_from_cache(
     summary = build_summary(selected_posts)
     all_posts_summary = build_summary(posts_all)
     leaderboards = build_comment_leaderboards(posts_all, top_n=3)
+    saved_selection = store.read_stage("comment_selection")
+    if isinstance(saved_selection, dict) and "selected" in saved_selection:
+        original_boards = community_stats.get("leaderboards") or leaderboards
+        leaderboards = apply_comment_selection(original_boards, saved_selection["selected"])
     active_period = (
         community_stats.get("active_period")
         if isinstance(community_stats, dict) and isinstance(community_stats.get("active_period"), dict)
@@ -64,19 +83,6 @@ def reexport_from_cache(
     export_config = dict(run_config) if isinstance(run_config, dict) else {}
     export_config["report_title"] = report_title
 
-    files: dict[str, Any] = {
-        "markdown": run_dir / "weekly_report.md",
-        "docx": [],
-        "docx_sum": run_dir / "weekly_report_sum.docx",
-        "xlsx": run_dir / "weibo_posts.xlsx",
-        "csv": run_dir / "weibo_posts.csv",
-        "summary": run_dir / "weibo_summary.txt",
-        "weibo_body": run_dir / "weibo_body.txt",
-        "images": run_dir / "images",
-        "image_report_preview": None,
-        "image_report_pages": [],
-        "image_report_metadata": None,
-    }
     ctx = ExportContext(
         run_dir=run_dir,
         selected_posts=selected_posts,
@@ -90,65 +96,18 @@ def reexport_from_cache(
     )
 
     try:
-        _remove_legacy_report_files(run_dir)
-        if "excel" in export_set or "xlsx" in export_set:
-            export_excel(ctx, files["xlsx"])
-        if "csv" in export_set:
-            export_posts_csv(selected_posts, files["csv"])
-        if "summary" in export_set:
-            write_summary_txt(
-                summary,
-                files["summary"],
-                leaderboards=leaderboards,
-                active_period=active_period,
-                all_posts_summary=all_posts_summary,
-                carryover_hours=int(run_config.get("carryover_hours") or 0) if isinstance(run_config, dict) else 0,
-            )
-        if "weibo_body" in export_set:
-            files["weibo_body"] = export_weibo_body(ctx, files["weibo_body"])
+        previous = read_manifest(run_dir, {}) or {}
+        files = generate_reports(ctx, export_set, active_period=active_period, all_summary=all_posts_summary,
+                                 previous=previous, combined=export_weekly_report_sum_docx,
+                                 render=export_image_report)
         if "docx" in export_set:
-            _remove_generated_docx(run_dir)
-            docx_paths = export_docx(ctx, run_dir / "weekly_report.docx")
-            files["docx"] = docx_paths
-            files["docx_sum"] = export_weekly_report_sum_docx(
-                selected_posts,
-                run_dir / "weekly_report_sum.docx",
-                title=report_title,
-                leaderboards=leaderboards,
-                preselected=True,
-                ctx=ctx,
-            )
-        if "markdown" in export_set:
-            export_weekly_report_md(
-                selected_posts,
-                files["markdown"],
-                title=report_title,
-                leaderboards=leaderboards,
-                preselected=True,
-            )
-        if "long_images" in export_set:
-            image_result = export_image_report(ctx)
-            files["image_report_preview"] = image_result.preview
-            files["image_report_pages"] = image_result.pages
-            files["image_report_metadata"] = image_result.metadata
-            warnings.extend(image_result.warnings)
+            _remove_superseded_docx(run_dir, set(files["docx"] + [files["docx_sum"]]), warnings)
+        _remove_legacy_report_files(run_dir)
     except PermissionError as err:
         raise ReexportError("文件写入失败", "请关闭正在打开的 Word/Excel 文件后重试。") from err
     except OSError as err:
         raise ReexportError("文件写入失败", "请确认导出目录可写，并关闭正在打开的导出文件后重试。") from err
 
-    if not files["docx"]:
-        previous_manifest = read_manifest(run_dir, {}) or {}
-        previous_files = previous_manifest.get("files") if isinstance(previous_manifest, dict) else {}
-        files["docx"] = [run_dir / path for path in (previous_files or {}).get("docx", []) or []]
-    if not files["image_report_pages"] and not files["image_report_preview"]:
-        previous_manifest = read_manifest(run_dir, {}) or {}
-        previous_files = previous_manifest.get("files") if isinstance(previous_manifest, dict) else {}
-        files["image_report_preview"] = run_dir / previous_files["image_report_preview"] if (previous_files or {}).get("image_report_preview") else None
-        files["image_report_pages"] = [run_dir / path for path in (previous_files or {}).get("image_report_pages", []) or []]
-        files["image_report_metadata"] = run_dir / previous_files["image_report_metadata"] if (previous_files or {}).get("image_report_metadata") else None
-
-    previous = read_manifest(run_dir, {}) or {}
     manifest = build_manifest(
         ctx,
         files,
@@ -157,14 +116,65 @@ def reexport_from_cache(
         previous=previous,
         status="reexported",
     )
-    write_manifest(run_dir, manifest)
     store.write_stage("run_config", export_config)
     store.write_stage("selected_posts", selected_posts)
+    store.write_stage("images_manifest", images_manifest)
+    _, archive = finish_report(run_dir, manifest)
     return {
         "message": "重新生成完成",
         "manifest": sanitize_for_cache(manifest),
-        "result": _manifest_to_result(run_dir, manifest),
+        "result": {**_manifest_to_result(run_dir, manifest), "zip_path": str(archive or "")},
     }
+
+
+def _reexport_activity(run_dir: Path, store: CacheStore, posts: list[dict], config: dict) -> dict:
+    from modules.activity_rules import apply_activity_scores
+    from modules.activity_stats import build_activity_comment_leaderboards
+    from modules.activity_pipeline import ActivityPipeline
+    from datetime import datetime
+
+    community = store.read_stage("community_stats") or {}
+    warnings = list(community.get("warnings") or [])
+    scope = store.read_stage("activity_comment_posts")
+    if not isinstance(scope, list):
+        scope = posts
+        warnings.append("旧版缓存仅含参赛帖评论，无法离线补回全超话评论；请运行新版活动抓取补全。")
+    images = store.read_stage("images_manifest") or {}
+    # Restore all entries, regardless of any report-oriented selected IDs.
+    posts = _restore_image_paths_from_manifest(run_dir, posts, images)
+    scope = _restore_image_paths_from_manifest(run_dir, scope, images)
+    for post in posts:
+        if int(config.get("activity_pipeline_version") or 0) < 2:
+            comments = post.get("all_comments_data") or []
+            from modules.activity_comments import author_reply_rounds
+            post["non_author_comments"] = sum(bool(c.get("user_id")) and str(c.get("user_id")) != str(post.get("author_id")) for c in comments)
+            post["author_replies"] = author_reply_rounds(comments, str(post.get("author_id") or ""))
+            post["comment_status"] = "legacy_needs_refresh"
+            ActivityPipeline.score(post)
+    observed = next((p.get("score_observed_at") for p in posts if p.get("score_observed_at")), config.get("created_at"))
+    try:
+        when = datetime.fromisoformat(str(observed))
+    except ValueError:
+        when = datetime.now()
+    apply_activity_scores(posts, reference_time=when)
+    boards = build_activity_comment_leaderboards(scope)
+    audit = store.read_stage("activity_audit") or {"coverage": {"status": "legacy_needs_refresh"}, "sources": []}
+    review = store.read_stage("activity_review_candidates") or []
+    files = export_activity_package(posts, run_dir, comment_posts=scope, audit=audit,
+                                    review_candidates=review, leaderboards=boards, warnings=warnings)
+    files["images"] = run_dir / "images"
+    ctx = ExportContext(run_dir=run_dir, selected_posts=posts, all_posts=posts, config=config,
+                        stats={"total_posts": len(posts)}, warnings=warnings, images_manifest=images, reexport=True)
+    manifest = build_manifest(ctx, files, previous=read_manifest(run_dir, {}) or {}, status="reexported")
+    manifest["activity_coverage"] = audit.get("coverage") or {}
+    store.write_stage("posts_scored", posts)
+    store.write_stage("selected_posts", posts)
+    _, archive = finish_report(run_dir, manifest)
+    return {"message": "活动复核包已重新生成（离线重生成不会补抓缺失数据）", "manifest": manifest,
+            "result": {"run_dir": str(run_dir), "report_mode": "activity", "total_posts": len(posts),
+                       **{k: str(v) for k, v in files.items()}, "warnings": manifest["warnings"], "manifest": manifest,
+                       "zip_path": str(archive or ""),
+                       "activity_coverage": audit.get("coverage") or {}}}
 
 
 def _resolve_selected_posts(
@@ -189,18 +199,10 @@ def _resolve_selected_posts(
 
 
 def _report_title_from_config(config: Any) -> str:
-    if not isinstance(config, dict):
-        return build_report_title()
-    explicit_title = str(config.get("report_title") or "").strip()
-    if explicit_title:
-        return format_report_title_with_issue(
-            normalize_report_title(explicit_title),
-            config.get("issue") or config.get("week_issue"),
-        )
-    return format_report_title_with_issue(
-        build_report_title(config.get("super_topic_name"), config.get("super_topic")),
-        config.get("issue") or config.get("week_issue"),
-    )
+    config = config if isinstance(config, dict) else {}
+    title = publication_title(config)
+    issue = weekly_issue_from_config(config)
+    return format_report_title_with_issue(title, issue) if issue else title
 
 
 def _restore_image_paths_from_manifest(
@@ -237,9 +239,18 @@ def _restore_image_paths_from_manifest(
         if post_paths:
             post["image_local_paths"] = " | ".join(post_paths)
             post["downloaded_image_count"] = len(post_paths)
+            # Preserve the URL/file association across quality upgrades and
+            # folder moves; positional guesses can drop or misassign old files.
+            post["image_download_results"] = [
+                row for row in post.get("image_download_results") or [] if row.get("type") != "post_image"
+            ] + [dict(row, ok=True, local_path=_manifest_local_path(run_dir, row)) for row in post_rows] + [
+                dict(row, ok=False) for row in images_manifest.get("failed") or []
+                if str(row.get("post_id") or "") == post_id and row.get("type") == "post_image"
+            ]
 
         comment_paths_all: list[str] = []
-        comments = list(post.get("top_comments_data") or [])
+        comment_key = "all_comments_data" if post.get("download_all_comment_images") else "top_comments_data"
+        comments = list(post.get(comment_key) or [])
         if comments and comment_rows:
             rows_by_url: dict[str, list[dict]] = {}
             for row in comment_rows:
@@ -263,7 +274,7 @@ def _restore_image_paths_from_manifest(
                     comment["image_local_paths"] = " | ".join(local_paths)
                     comment_paths_all.extend(local_paths)
 
-            post["top_comments_data"] = comments
+            post[comment_key] = comments
 
         if comment_paths_all:
             post["comment_image_local_paths"] = " | ".join(comment_paths_all)
@@ -300,33 +311,13 @@ def _pop_manifest_row(
     return None
 
 
-def _normalize_export_types(export_types: list[str] | None) -> set[str]:
-    if not export_types:
-        return set(DEFAULT_EXPORT_TYPES)
-    aliases = {
-        "xlsx": "excel",
-        "jpg": "long_images",
-        "image": "long_images",
-        "images": "long_images",
-        "image_report": "long_images",
-        "long_image": "long_images",
-        "long-images": "long_images",
-        "weibo": "weibo_body",
-        "weibo-body": "weibo_body",
-        "weibo_body_txt": "weibo_body",
-    }
-    result = {aliases.get(str(item).lower(), str(item).lower()) for item in export_types}
-    return result & (DEFAULT_EXPORT_TYPES | {"xlsx"}) or set(DEFAULT_EXPORT_TYPES)
-
-
-def _remove_generated_docx(run_dir: Path) -> None:
-    for pattern in ("weekly_report*.docx", "warma_weekly_report*.docx"):
-        for path in run_dir.glob(pattern):
-            if _is_generated_report_docx(path.name):
+def _remove_superseded_docx(run_dir: Path, current: set[Path], warnings: list[str]) -> None:
+    for path in run_dir.glob("weekly_report*.docx"):
+        if path not in current and _is_generated_report_docx(path.name):
+            try:
                 path.unlink(missing_ok=True)
-    target = run_dir / "weekly_report_sum.docx"
-    if target.exists():
-        target.unlink()
+            except OSError as err:
+                warnings.append(f"旧分卷 {path.name} 未清理，请按本次导出清单查看。{err}")
 
 
 def _is_generated_report_docx(name: str) -> bool:
@@ -341,7 +332,7 @@ def _is_generated_report_docx(name: str) -> bool:
 
 def _remove_legacy_report_files(run_dir: Path) -> None:
     for path in [run_dir / "warma_weekly_report.md", *run_dir.glob("warma_weekly_report*.docx")]:
-        if path.exists():
+        if path.exists() and (path.name == "warma_weekly_report.md" or _is_generated_report_docx(path.name)):
             path.unlink(missing_ok=True)
 
 
@@ -366,34 +357,3 @@ def _split_paths(value: Any) -> list[str]:
     else:
         rows = [part.strip() for part in str(value or "").replace("\n", "|").split("|")]
     return [item for item in rows if item]
-
-
-def _manifest_to_result(run_dir: Path, manifest: dict[str, Any]) -> dict[str, Any]:
-    files = manifest.get("files") if isinstance(manifest, dict) else {}
-
-    def abs_path(value: Any) -> str:
-        text = str(value or "").strip()
-        if not text:
-            return ""
-        path = Path(text)
-        return str(path if path.is_absolute() else run_dir / path)
-
-    docx = [abs_path(item) for item in list((files or {}).get("docx") or []) if item]
-    image_report_pages = [abs_path(item) for item in list((files or {}).get("image_report_pages") or []) if item]
-    return {
-        "run_dir": str(run_dir),
-        "image_dir": abs_path((files or {}).get("images_dir") or (files or {}).get("images")),
-        "xlsx": abs_path((files or {}).get("xlsx") or (files or {}).get("excel")),
-        "csv": abs_path((files or {}).get("csv")),
-        "docx": docx,
-        "docx_sum": abs_path((files or {}).get("docx_sum")),
-        "md": abs_path((files or {}).get("markdown")),
-        "summary": abs_path((files or {}).get("summary")),
-        "weibo_body": abs_path((files or {}).get("weibo_body")),
-        "image_report_preview": abs_path((files or {}).get("image_report_preview")),
-        "image_report_pages": image_report_pages,
-        "image_report_metadata": abs_path((files or {}).get("image_report_metadata")),
-        "failed_image_count": int(manifest.get("failed_image_count") or 0),
-        "warnings": list(manifest.get("warnings") or []),
-        "manifest": manifest,
-    }

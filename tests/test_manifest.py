@@ -43,6 +43,7 @@ class ManifestTests(unittest.TestCase):
             self.assertIn("image_report_pages", manifest["files"])
             self.assertIn("image_report_metadata", manifest["files"])
             self.assertIn("cache", manifest)
+            self.assertEqual(manifest["cache"]["selection_audit"], "cache/selection_audit.json")
             self.assertEqual(manifest["files"]["markdown"], "report.md")
 
     def test_write_manifest(self) -> None:

@@ -55,15 +55,45 @@ def collect_top_comment_image_urls(top_comments: list[dict[str, Any]]) -> list[s
 
 
 def extract_status_image_urls(status: dict[str, Any]) -> list[str]:
+    """Only attached pictures, never a recursive walk of video/link metadata."""
     urls: list[str] = []
     if not isinstance(status, dict):
         return urls
-    urls.extend(extract_urls_from_data_node(status.get("pic_infos")))
-    urls.extend(extract_urls_from_data_node(status.get("pic")))
-    urls.extend(extract_urls_from_data_node(status.get("url_struct")))
-    urls.extend(extract_urls_from_data_node(status.get("url_objects")))
-    urls.extend(extract_urls_from_data_node(status.get("mix_media_info")))
+    infos = status.get("pic_infos") or {}
+    picture_nodes = []
+    mix = status.get("mix_media_info") or {}
+    if isinstance(mix, dict):
+        picture_nodes.extend(item.get("data") or {} for item in mix.get("items", [])
+                             if isinstance(item, dict) and str(item.get("type")).lower() in {"pic", "image", "1"})
+    if isinstance(infos, dict):
+        order = status.get("pic_ids") or list(infos)
+        picture_nodes.extend(infos[pid] for pid in order if pid in infos)
+    if isinstance(status.get("pics"), list):
+        picture_nodes.extend(status["pics"])
+    if status.get("pic"):
+        picture_nodes.append(status["pic"])
+    for node in picture_nodes:
+        url = best_picture_url(node)
+        if url:
+            urls.append(url)
     return dedup_image_urls(urls)
+
+
+def best_picture_url(node: Any) -> str:
+    if isinstance(node, str):
+        return to_original_pic_url(node) if looks_like_image_url(node) else ""
+    if not isinstance(node, dict):
+        return ""
+    # Prefer the supplied original-size variant, not the first thumbnail found.
+    for key in ("largest", "original", "large", "mw2000", "bmiddle", "thumbnail"):
+        child = node.get(key)
+        if isinstance(child, dict) and looks_like_image_url(str(child.get("url") or "")):
+            return to_original_pic_url(child["url"])
+    for key in ("original_pic", "url", "pic_url", "ori_url", "bmiddle_pic", "thumbnail_pic"):
+        value = node.get(key)
+        if isinstance(value, str) and looks_like_image_url(value):
+            return to_original_pic_url(value)
+    return ""
 
 
 def collect_comment_image_urls(comment: dict[str, Any]) -> list[str]:
@@ -75,8 +105,7 @@ def collect_comment_image_urls(comment: dict[str, Any]) -> list[str]:
         urls.extend(split_multi_urls(direct, sep="|"))
     elif isinstance(direct, list):
         urls.extend([str(item) for item in direct if str(item).strip()])
-    for key in ("pic", "pic_infos", "url_struct", "url_objects", "mix_media_info"):
-        urls.extend(extract_urls_from_data_node(comment.get(key)))
+    urls.extend(extract_status_image_urls(comment))
     return dedup_image_urls(urls)
 
 

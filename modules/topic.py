@@ -13,11 +13,21 @@ PLATFORM_TITLE_SUFFIX_RE = re.compile(
 )
 
 
-def build_report_title(topic_name: str | None = None, super_topic: str | None = None) -> str:
+def build_report_title(
+    topic_name: str | None = None,
+    super_topic: str | None = None,
+    report_mode: str = "weekly",
+) -> str:
     name = normalize_super_topic_name(topic_name or "")
     if not name:
         name = normalize_super_topic_name(str(super_topic or ""))
-    return f"{name or '微博'}超话周报"
+    mode = str(report_mode or "").strip().lower()
+    if mode == "activity":
+        return "Warma超话2026暑期活动统计"
+    if mode == "birthday":
+        return f"{name or 'Warma'}超话生贺特辑"
+    report_kind = "月刊" if mode == "monthly" else "周报"
+    return f"{name or '微博'}超话{report_kind}"
 
 
 def normalize_issue_value(value: object) -> str:
@@ -35,9 +45,35 @@ def calculate_weekly_issue(reference: datetime | None = None) -> int:
     return max(1, weeks + 1)
 
 
+def weekly_issue_from_config(config: dict) -> str:
+    """Prefer a chosen issue, falling back to a title saved by older versions."""
+    if str(config.get("report_mode") or "weekly").strip().lower() != "weekly":
+        return ""
+    issue = normalize_issue_value(config.get("issue") or config.get("week_issue"))
+    if issue:
+        return issue
+    for key in ("report_title", "image_report_title"):
+        match = re.search(r"第\s*(\d+)\s*期\s*$", str(config.get(key) or ""))
+        if match:
+            return normalize_issue_value(match.group(1))
+    return ""
+
+
+def publication_title(config: dict, *, image_title: bool = False) -> str:
+    """Unnumbered publication name shared by text, image and historical exports."""
+    mode = str(config.get("report_mode") or "weekly").strip().lower()
+    override = config.get("image_report_title") if image_title else None
+    title = normalize_report_title(override or config.get("report_title"))
+    if title:
+        if mode == "monthly" and title.endswith("周报"):
+            return title.removesuffix("周报") + "月刊"
+        return title
+    return build_report_title(config.get("super_topic_name"), config.get("super_topic"), mode)
+
+
 def format_report_title_with_issue(title: str, issue: object) -> str:
     clean_title = normalize_report_title(title).strip()
-    normalized_issue = normalize_issue_value(issue)
+    normalized_issue = weekly_issue_from_config({"issue": issue, "report_title": title})
     if not clean_title or not normalized_issue:
         return clean_title
     clean_title = re.sub(r"\s*第\d+期\s*$", "", clean_title).strip()
@@ -48,12 +84,13 @@ def normalize_report_title(value: str | None) -> str:
     raw = normalize_weibo_text(str(value or "")).strip()
     if not raw:
         return ""
-    raw = re.sub(r"\s*第\d+期\s*$", "", raw).strip()
+    raw = re.sub(r"\s*第\s*\d+\s*期\s*$", "", raw).strip()
     raw = PLATFORM_TITLE_SUFFIX_RE.sub("", raw).strip()
-    if raw.endswith("周报"):
-        topic_name = normalize_super_topic_name(raw.removesuffix("周报"))
-        if topic_name:
-            return build_report_title(topic_name)
+    for suffix, mode in (("周报", "weekly"), ("月刊", "monthly")):
+        if raw.endswith(suffix):
+            topic_name = normalize_super_topic_name(raw.removesuffix(suffix))
+            if topic_name:
+                return build_report_title(topic_name, report_mode=mode)
     return raw
 
 
@@ -64,7 +101,7 @@ def normalize_super_topic_name(value: str) -> str:
     raw = raw.strip().strip("#")
     raw = re.sub(r"^https?://\S+$", "", raw, flags=re.I)
     raw = re.sub(r"^100808[0-9a-fA-F]+$", "", raw)
-    raw = re.split(r"[,，、]", raw)[0].strip()
+    raw = _pick_topic_name_segment(raw)
     raw = PLATFORM_TITLE_SUFFIX_RE.sub("", raw)
     raw = re.sub(r"\s*[-_~｜|—–－]+.*$", "", raw)
     raw = re.sub(r"(?:微博)?超话(?:社区|详情|首页|主页)?$", "", raw)
@@ -72,7 +109,19 @@ def normalize_super_topic_name(value: str) -> str:
     raw = raw.strip(" #　-—~｜|：:")
     if not raw or raw.lower() in {"weibo", "m.weibo.cn", "weibo.com"}:
         return ""
+    if raw.lower() == "warma":
+        return "Warma"
     return raw[:40]
+
+
+def _pick_topic_name_segment(raw: str) -> str:
+    parts = [part.strip(" #　-—~｜|：:") for part in re.split(r"[，,、。；;]+", raw) if part.strip()]
+    if not parts:
+        return raw
+    for part in parts:
+        if "超话" in part:
+            return part
+    return parts[0] if len(parts[0]) <= 40 else raw
 
 
 def extract_super_topic_name(page_html: str, fallback: str | None = None) -> str:

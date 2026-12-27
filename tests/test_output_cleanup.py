@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
+from core.cache import CACHE_ROOT_ENV, CacheStore
 from core.output_cleanup import cleanup_output, cleanup_preview, output_summary
 from server.handlers import parse_optional_int
 
@@ -93,6 +96,27 @@ class OutputCleanupTests(unittest.TestCase):
         rows = {item["run_id"]: item for item in unprotected["all_items"]}
         self.assertTrue(rows["20260512_010101"]["selected"])
         self.assertEqual(rows["20260512_010101"]["directory_kind"], "normal_complete")
+
+    def test_unfinished_work_needs_explicit_selection_and_project_cache_is_preserved(self) -> None:
+        with patch.dict(os.environ, {CACHE_ROOT_ENV: str(self.root / "project_cache")}):
+            unfinished = self.root / "20260510_010101"
+            diagnostic = self.root / "20260511_010101"
+            unfinished.mkdir()
+            diagnostic.mkdir()
+            store = CacheStore(unfinished)
+            store.write_stage("run_config", {"report_mode": "weekly"})
+            store.write_stage("posts_raw", [{"post_id": "1"}])
+            CacheStore(diagnostic).write_stage("run_failure", {"stage": "crawl"})
+
+            preview = cleanup_preview(self.root, keep_recent=0)
+            self.assertEqual(preview["delete_count"], 0)
+            self.assertEqual(len(preview["all_items"]), 2)
+            self.assertTrue(all(row["has_recovery_data"] for row in preview["all_items"]))
+
+            cleanup_output(self.root, confirm=True, selected_run_ids=[unfinished.name])
+            self.assertFalse(unfinished.exists())
+            self.assertTrue(diagnostic.exists())
+            self.assertTrue((store.cache_dir / "posts_raw.json").is_file())
 
     def test_cleanup_uses_selected_run_ids(self) -> None:
         first = self._make_run("20260510_010101", can_reexport=False)

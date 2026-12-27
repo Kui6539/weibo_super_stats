@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import shutil
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from io import BytesIO
 from pathlib import Path
@@ -12,7 +13,7 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 
 from core.cache import CacheStore
 from core.errors import JobCancelled
-from modules.images.url_extract import dedup_image_urls, split_multi_urls
+from modules.images.media_policy import still_urls
 
 THUMBNAIL_DIR_NAME = "candidate_thumbnails"
 DEFAULT_MAX_PER_POST = 3
@@ -30,6 +31,7 @@ def build_candidate_thumbnails(
     cache_store: CacheStore,
     *,
     cookie: str = "",
+    reuse_from: Path | None = None,
     max_per_post: int = DEFAULT_MAX_PER_POST,
     max_workers: int = DEFAULT_MAX_WORKERS,
     fetch_bytes: FetchBytes | None = None,
@@ -41,11 +43,26 @@ def build_candidate_thumbnails(
     tasks, post_image_counts = _thumbnail_tasks(posts, thumbnail_dir, max_per_post=max_per_post)
     for post in posts:
         post["candidate_thumbnail_urls"] = []
+        post["candidate_thumbnail_paths"] = ""
         post["candidate_thumbnail_count"] = 0
+    if reuse_from is not None:
+        # Resume is local-only unless selected repairs specifically need the network.
+        # Match by URL digest rather than the old rank, which can change after repair.
+        old = reuse_from.resolve() / THUMBNAIL_DIR_NAME
+        existing = {}
+        if old.resolve() == old:
+            existing = {
+                path.stem.rsplit("_", 1)[-1]: path
+                for path in old.glob("candidate_*.jpg")
+                if path.is_file() and path.resolve().parent == old
+            }
+        for task in tasks:
+            task["reuse_path"] = existing.get(task["path"].stem.rsplit("_", 1)[-1])
+        tasks = [task for task in tasks if task["reuse_path"] is not None]
     _emit_progress(
         progress_callback,
         "start",
-        "开始下载预选帖缩略图："
+        ("复用预选帖缩略图：" if reuse_from is not None else "开始下载预选帖缩略图：") +
         f"候选 {len(posts)} 条，带图 {sum(1 for count in post_image_counts if count > 0)} 条，"
         f"计划缓存 {len(tasks)} 张（每帖最多 {max(1, int(max_per_post or DEFAULT_MAX_PER_POST))} 张）。",
         current=0,
@@ -57,9 +74,11 @@ def build_candidate_thumbnails(
         },
     )
     if not tasks:
-        _emit_progress(progress_callback, "skip", "预选帖没有图片，跳过缩略图下载。", level="warning", current=1, total=1)
+        message = "没有可复用的预选帖缩略图。" if reuse_from is not None else "预选帖没有图片，跳过缩略图下载。"
+        _emit_progress(progress_callback, "skip", message, level="warning", current=1, total=1)
         return {"total": 0, "success": 0, "failed": 0, "dir": str(thumbnail_dir)}
 
+    cache_store.init()
     thumbnail_dir.mkdir(parents=True, exist_ok=True)
     headers = _request_headers(cookie)
     workers = max(1, min(int(max_workers or DEFAULT_MAX_WORKERS), len(tasks)))
@@ -136,7 +155,7 @@ def _thumbnail_tasks(
     post_image_counts: list[int] = []
     limit = max(1, int(max_per_post or DEFAULT_MAX_PER_POST))
     for post_index, post in enumerate(posts):
-        all_urls = dedup_image_urls(split_multi_urls(str(post.get("original_image_urls") or ""), sep="|"))
+        all_urls = still_urls(post)
         post_image_counts.append(len(all_urls))
         for image_index, url in enumerate(all_urls[:limit], start=1):
             digest = hashlib.md5(url.encode("utf-8")).hexdigest()
@@ -171,6 +190,9 @@ def _build_one_thumbnail(
     if path.exists() and path.is_file():
         return {**task, "ok": True, "source": "cache"}
     try:
+        if "reuse_path" in task:
+            shutil.copyfile(task["reuse_path"], path)
+            return {**task, "ok": True, "source": "cache"}
         raw = fetch_bytes(str(task["url"]), headers) if fetch_bytes else _fetch_bytes(str(task["url"]), headers)
         if not raw:
             return {**task, "ok": False, "error": "empty image response"}

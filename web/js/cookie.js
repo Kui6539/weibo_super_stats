@@ -197,9 +197,9 @@ window.WeiboCookie = {
       return selectedBrowser === "chrome" ? "Chrome" : "Edge";
     }
 
-    function updateSummary() {
+    function updateSummary({ restored = false } = {}) {
       const length = fields.cookie.value.trim().length;
-      ui.cookieSummary.textContent = length ? `已填写 Cookie，长度 ${length} 字符` : "未填写 Cookie";
+      ui.cookieSummary.textContent = length ? (restored ? "已载入本地配置" : "已填写") : "未填写";
       ui.cookieStateBadge.textContent = statusLabel(cookieValidationState);
       ui.cookieStateBadge.className = `mini-badge cookie-state ${cookieValidationState}`;
     }

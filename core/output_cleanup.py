@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import os
 import re
 import shutil
+import stat
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -10,6 +12,8 @@ from core.cache import CacheStore, read_manifest, sanitize_for_cache
 from core.errors import ConfigError
 from core.history import ROOT_DIR
 from core.paths import is_relative_to
+from core.resume import checkpoint
+from core.run_guard import reserve_runs
 
 RUN_DIR_RE = re.compile(r"^\d{8}_\d{6}$")
 
@@ -17,8 +21,8 @@ RUN_DIR_RE = re.compile(r"^\d{8}_\d{6}$")
 def output_summary(output_dir: str | Path = "output") -> dict[str, Any]:
     root = resolve_output_root(output_dir)
     run_dirs = list_run_dirs(root)
-    total_size = sum(_dir_size(path) for path in run_dirs)
     rows = [_summarize_run_dir(path) for path in run_dirs]
+    total_size = sum(row['size'] for row in rows)
     return sanitize_for_cache(
         {
             "output_dir": _rel_project(root),
@@ -77,6 +81,9 @@ def cleanup_preview(
             output_complete=output_complete,
             meets_rules=meets_rules,
         )
+        if summary["has_recovery_data"]:
+            # An unfinished but recoverable run isn't disposable by default.
+            default_selected = include_failed and meets_rules
         selected = (summary["run_id"] in selected_override) if selected_override is not None else default_selected
         summary = {
             **summary,
@@ -84,7 +91,10 @@ def cleanup_preview(
             "cleanup_eligible": meets_rules,
             "selected": selected,
             "selected_by_default": default_selected,
-            "cleanup_reason": _cleanup_reason(cache_incomplete, output_incomplete, meets_rules),
+            "cleanup_reason": (
+                "包含可恢复的检查点或失败诊断" if summary["has_recovery_data"]
+                else _cleanup_reason(cache_incomplete, output_incomplete, meets_rules)
+            ),
         }
         all_rows.append(summary)
 
@@ -183,12 +193,18 @@ def cleanup_output(
         return {**preview, "deleted": False, "message": "未确认删除，仅返回预览。"}
     root = resolve_output_root(output_dir)
     deleted: list[str] = []
-    for item in list(preview.get("items") or []):
-        run_dir = (ROOT_DIR / str(item.get("report_dir") or "")).resolve()
-        if not is_relative_to(run_dir, root) or not RUN_DIR_RE.match(run_dir.name):
+    targets = []
+    for item in preview.get("items") or []:
+        candidate = ROOT_DIR / str(item.get("report_dir") or "")
+        run_dir = candidate.resolve()
+        if run_dir.parent != root or run_dir != candidate.absolute() or not RUN_DIR_RE.fullmatch(run_dir.name):
             continue
-        shutil.rmtree(run_dir, ignore_errors=False)
-        deleted.append(_rel_project(run_dir))
+        targets.append(run_dir)
+    # Reject the entire cleanup before deleting anything if a run is in use.
+    with reserve_runs(*targets):
+        for run_dir in targets:
+            shutil.rmtree(run_dir, ignore_errors=False)
+            deleted.append(_rel_project(run_dir))
     return {**preview, "deleted": True, "deleted_dirs": deleted, "message": f"已删除 {len(deleted)} 个运行目录。"}
 
 
@@ -210,18 +226,25 @@ def resolve_output_root(output_dir: str | Path) -> Path:
 
 def _summarize_run_dir(run_dir: Path) -> dict[str, Any]:
     manifest = read_manifest(run_dir, {}) or {}
-    cache_status = CacheStore(run_dir).get_cache_status()
+    store = CacheStore(run_dir)
+    cache_status = store.availability()
+    size = _dir_size(run_dir)
     warnings = manifest.get("warnings") if isinstance(manifest, dict) else []
     output_status = _output_files_status(run_dir, manifest if isinstance(manifest, dict) else {})
+    has_recovery_data = not output_status.get("complete") and (
+        (store.cache_dir / "run_failure.json").is_file()
+        or (not cache_status.get("can_reexport") and bool(checkpoint(run_dir, store=store)))
+    )
     return {
         "run_id": run_dir.name,
         "report_dir": _rel_project(run_dir),
         "status": str(manifest.get("status") or "unknown") if isinstance(manifest, dict) else "unknown",
         "created_at": str(manifest.get("created_at") or _run_time_text(run_dir)) if isinstance(manifest, dict) else _run_time_text(run_dir),
         "updated_at": str(manifest.get("updated_at") or "") if isinstance(manifest, dict) else "",
-        "size": _dir_size(run_dir),
-        "size_mb": round(_dir_size(run_dir) / 1024 / 1024, 2),
+        "size": size,
+        "size_mb": round(size / 1024 / 1024, 2),
         "has_cache": bool(cache_status.get("has_cache")),
+        "has_recovery_data": has_recovery_data,
         "can_reexport": bool(cache_status.get("can_reexport")),
         "output_files_known": bool(output_status.get("known")),
         "output_files_complete": bool(output_status.get("complete")),
@@ -279,6 +302,16 @@ def _manifest_output_paths(files: dict[str, Any]) -> list[str]:
         "images",
         "image_report_preview",
         "image_report_metadata",
+        "activity_review",
+        "activity_posts_csv",
+        "activity_fanwork_csv",
+        "activity_nonfanwork_csv",
+        "activity_commenter_csv",
+        "activity_comments_csv",
+        "activity_data_json",
+        "activity_html",
+        "activity_audit",
+        "activity_scope_csv",
     ):
         add(files.get(key))
     for list_key in ("docx", "image_report_pages"):
@@ -306,12 +339,23 @@ def _fallback_output_paths(run_dir: Path) -> list[str]:
 
 def _dir_size(path: Path) -> int:
     total = 0
-    for file in path.rglob("*"):
-        if file.is_file():
-            try:
-                total += file.stat().st_size
-            except OSError:
-                continue
+    pending = [path]
+    while pending:
+        folder = pending.pop()
+        try:
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    try:
+                        if entry.is_file():
+                            total += entry.stat().st_size
+                        elif entry.is_dir(follow_symlinks=False):
+                            # Avoid descending into junctions or cycles.
+                            if getattr(entry.stat(follow_symlinks=False), "st_reparse_tag", 0) != getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003):
+                                pending.append(entry.path)
+                    except OSError:
+                        continue
+        except OSError:
+            continue
     return total
 
 

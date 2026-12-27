@@ -8,12 +8,12 @@ from docx.enum.text import WD_PARAGRAPH_ALIGNMENT
 
 
 def add_post_images(document: DocxDocument, post: dict[str, Any], ctx: Any) -> None:
-    for image_path in _split_paths(post.get("image_local_paths")):
+    for image_path in image_paths(post.get("image_local_paths")):
         _add_scaled_right_aligned_picture(document, image_path, get_image_display_width("post_image", ctx), ctx)
 
 
 def add_comment_images(document: DocxDocument, comment: dict[str, Any], ctx: Any) -> None:
-    for image_path in _split_paths(comment.get("image_local_paths")):
+    for image_path in image_paths(comment.get("image_local_paths")):
         _add_scaled_right_aligned_picture(document, image_path, get_image_display_width("comment_image", ctx), ctx)
 
 
@@ -42,7 +42,7 @@ def _add_scaled_right_aligned_picture(document: DocxDocument, image_path: str, s
             ctx.warnings.append(f"DOCX 图片插入失败：{type(err).__name__}")
 
 
-def _split_paths(value: Any) -> list[str]:
+def image_paths(value: Any) -> list[str]:
     if isinstance(value, list):
         parts = [str(item).strip() for item in value]
     else:

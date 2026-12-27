@@ -1,28 +1,32 @@
-﻿from __future__ import annotations
-
 """Crawler compatibility layer.
 
 已迁移：评分/过滤、评论榜单、Markdown/CSV/summary、DOCX、XLSX 等低风险导出入口。
 暂留：超话抓取调度、HTML 解析、长正文补全、评论请求调度、图片下载调度和部分历史辅助函数。
 """
 
-import hashlib
+from __future__ import annotations
+
 import heapq
 import json
-import math
 import re
+import threading
 import time
-from collections import Counter
-from collections.abc import Callable, Iterable
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import suppress
+from collections.abc import Callable, Iterable, Iterator
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
 from datetime import datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 import requests
 from bs4 import BeautifulSoup, Tag
+from core.cache import CacheStore
+from modules.comments.cache_policy import COMMENT_CACHE_SCHEMA_VERSION, reusable
+from modules.calibration import recalibrate, _date_key_from_publish_time as _date_key_from_publish_time, _time_age_ratio, _time_weight_from_age_ratio
 from core.crawl_types import CrawlConfig, CrawlError
+from core.errors import JobCancelled
+from core.quality import has_comment_414
 from export.csv_exporter import DEFAULT_EXPORT_COLUMN_MAP
 from export.csv_exporter import build_export_row as _export_build_row
 from export.csv_exporter import export_posts_csv as _export_posts_csv
@@ -44,6 +48,10 @@ from export.summary_exporter import analyze_active_period as _export_analyze_act
 from export.summary_exporter import build_summary as _export_build_summary
 from export.summary_exporter import calc_date_distribution_fit as _export_calc_date_distribution_fit
 from export.summary_exporter import write_summary_txt as _export_write_summary_txt
+from modules.activity_rules import (
+    ACTIVITY_REPORT_MODE,
+    extract_super_topic_level,
+)
 from modules.comments.ranking import build_comment_leaderboards as _comments_build_comment_leaderboards
 from modules.crawler_filters import should_exclude_post
 from modules.crawler_scoring import PreparedScoreConfig, calculate_score_values, prepare_score_config
@@ -60,7 +68,10 @@ from modules.images.url_extract import looks_like_image_url as _image_looks_like
 from modules.images.url_extract import split_multi_urls as _image_split_multi_urls
 from modules.images.url_extract import split_url_candidates as _image_split_url_candidates
 from modules.images.url_extract import to_original_pic_url as _image_to_original_pic_url
-from modules.text_cleaning import clean_topic_tags, collapse_blank_lines, normalize_weibo_text, strip_html_text
+from modules.post_normalizer import deduplicate_posts, post_identity_keys
+from modules.images.pipeline import download_post_images as download_post_images, _safe_filename_part as _safe_filename_part
+from modules.images.media_policy import media_fields, sanitize_still_media, MEDIA_VERSION
+from modules.text_cleaning import clean_post_text, clean_topic_tags, collapse_blank_lines, normalize_weibo_text, strip_html_text
 from modules.time_utils import normalize_date as _normalize_date
 from modules.time_utils import parse_weibo_time
 from modules.topic import build_report_title as _topic_build_report_title
@@ -69,6 +80,7 @@ from modules.topic import normalize_super_topic_name as _topic_normalize_super_t
 from modules.weibo_chaohua_api import CHAOHUA_API_URL
 from modules.weibo_chaohua_api import extract_chaohua_topic_name as _chaohua_extract_topic_name
 from modules.weibo_chaohua_api import initial_chaohua_params as _chaohua_initial_params
+from modules.weibo_chaohua_api import is_latest_chaohua_flow as _chaohua_is_latest_flow
 from modules.weibo_chaohua_api import next_chaohua_params as _chaohua_next_params
 from modules.weibo_chaohua_api import parse_chaohua_posts_from_json as _chaohua_parse_posts_from_json
 from modules.weibo_html_parser import extract_feed_html_from_page as _html_extract_feed_html_from_page
@@ -85,6 +97,13 @@ COMMENT_ANALYSIS_RATIO = 0.36
 FINAL_COMMENT_ANALYSIS_LIMIT = 45
 EXPORT_COLUMN_MAP = DEFAULT_EXPORT_COLUMN_MAP
 DOCX_SIZE_LIMIT_BYTES = 10 * 1000 * 1000
+LATEST_FLOW_NO_WINDOW_PAGE_LIMIT = 5
+SECONDARY_FLOW_MIN_PAGES = 12
+COMMENT_REPLY_PAGE_LIMIT = 50
+
+
+class CommentAuthError(RuntimeError):
+    pass
 
 
 class WeiboSuperTopicCrawler:
@@ -96,6 +115,8 @@ class WeiboSuperTopicCrawler:
         stage_callback: Callable[[str, list[dict]], None] | None = None,
         comment_cache_reader: Callable[[str], dict | None] | None = None,
         comment_cache_writer: Callable[[str, dict], None] | None = None,
+        post_archive_reader: Callable[[str], list[dict]] | None = None,
+        post_archive_writer: Callable[[str, list[dict], dict], Any] | None = None,
     ) -> None:
         self.cookie = cookie.strip()
         self.user_agent = user_agent or (
@@ -104,11 +125,24 @@ class WeiboSuperTopicCrawler:
             "Chrome/124.0.0.0 Safari/537.36"
         )
         self.progress_callback = progress_callback
+        self.stage_progress: Callable | None = None
         self.stage_callback = stage_callback
         self.comment_cache_reader = comment_cache_reader
         self.comment_cache_writer = comment_cache_writer
+        self.post_archive_reader = post_archive_reader
+        self.post_archive_writer = post_archive_writer
         self.topic_name = ""
         self.report_title = "微博超话周报"
+        self.report_mode = "weekly"
+        self.warnings: list[str] = []
+        self._comment_auth_failed = threading.Event()
+        self._comment_resume_at = 0.0
+        self._comment_backoff_lock = threading.Lock()
+        self._failed_first_pages: dict[str, float] = {}
+        self.page_timings: list[dict] = []
+        self._active_page: dict | None = None
+        self.cancel_checker: Callable[[], None] | None = None
+        self._topic_level_by_author: dict[str, tuple[int, str]] = {}
         self.session = requests.Session()
         self.session.headers.update(
             {
@@ -124,6 +158,155 @@ class WeiboSuperTopicCrawler:
         session.headers.update(self.session.headers)
         return session
 
+    def _check_cancelled(self) -> None:
+        if self.cancel_checker:
+            self.cancel_checker()
+
+    def _wait(self, seconds: float) -> None:
+        """Allow cancellation during page intervals and HTTP backoff."""
+        if seconds <= 0:
+            return
+        if not self.cancel_checker:
+            time.sleep(seconds)
+            return
+        self._check_cancelled()
+        while seconds > 0:
+            step = min(seconds, 0.2)
+            time.sleep(step)
+            seconds -= step
+            self._check_cancelled()
+
+    @contextmanager
+    def _post_request_workers(
+        self,
+        workers: int,
+        name: str,
+        process: Callable[..., Any],
+    ) -> Iterator[Callable[[dict], Future[Any]]]:
+        thread_state = threading.local()
+        sessions: list[requests.Session] = []
+        sessions_lock = threading.Lock()
+
+        def run(post: dict) -> Any:
+            self._check_cancelled()
+            session = getattr(thread_state, "session", None)
+            if session is None:
+                session = self._new_session()
+                thread_state.session = session
+                with sessions_lock:
+                    sessions.append(session)
+            else:
+                # Keep the connection pool but isolate response cookies per post,
+                # as when each post started with a fresh session.
+                session.cookies.clear()
+            return process(post, session=session)
+
+        try:
+            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix=name) as executor:
+                yield lambda post: executor.submit(run, post)
+        finally:
+            for session in sessions:
+                session.close()
+
+    def _timed_page(self, flow, page, fetch, *args, total=0, percent=None):
+        """Track the serial feed request, excluding intentional inter-page delays."""
+        record = {"flow": flow, "page": page, "attempts": []}
+        self._active_page = record
+        self._page_progress = (page, total, percent)
+        started = time.monotonic()
+        try:
+            return fetch(*args)
+        except Exception as err:
+            record["error"] = type(err).__name__
+            raise
+        finally:
+            self._active_page = None
+            record["seconds"] = round(time.monotonic() - started, 3)
+            record["retries"] = max(0, len(record["attempts"]) - 1)
+            self.page_timings.append(record)
+            if record["seconds"] >= 3 or record["retries"]:
+                self._log(f"{flow}第 {page} 页耗时 {record['seconds']:.2f} 秒，重试 {record['retries']} 次。")
+
+    def _record_page_attempt(self, started, outcome, retry, attempt, limit):
+        record = self._active_page
+        if record is None:
+            return
+        record["attempts"].append({"outcome": outcome, "seconds": round(time.monotonic() - started, 3)})
+        if retry and self.stage_progress:
+            page, total, percent = self._page_progress
+            message = f"{record['flow']}第 {page} 页遇到 {outcome}，重试 {attempt}/{limit - 1}"
+            self.stage_progress("crawl", page, total, message, percent)
+
+    def _retry_comment_414(self, params, attempt):
+        """Always retry a primary cursor. Coalesce duplicate fallback retries during a burst."""
+        now = time.monotonic()
+        root = params.get("is_mix") == "0" and "max_id" not in params
+        post_id = str(params.get("id") or "")
+        with self._comment_backoff_lock:
+            recent = self._failed_first_pages
+            for key in list(recent):
+                if now - recent[key] > 30:
+                    del recent[key]
+            if attempt > 1:
+                if root and post_id and params.get("flow") == "1":
+                    recent[post_id] = now
+                return False
+            # Do not suppress another stream, a reply, or a subsequent page.
+            # Only omit the identical second request for an already failing
+            # fallback first page after several independent primary failures.
+            if root and params.get("flow") != "1" and post_id in recent and len(recent) >= 3:
+                return False
+            self._comment_resume_at = now + 1.5
+            return True
+
+    def _request_with_retries(
+        self,
+        session: requests.Session,
+        url: str,
+        *,
+        retry_label: str = "微博请求",
+        max_attempts: int = 4,
+        **kwargs: Any,
+    ) -> requests.Response:
+        headers = dict(kwargs.pop("headers", {}) or {})
+        last_error: Exception | None = None
+        for attempt in range(1, max(1, max_attempts) + 1):
+            self._check_cancelled()
+            if url == COMMENTS_API_URL:
+                self._wait(self._comment_resume_at - time.monotonic())
+            started = time.monotonic() if self._active_page is not None else None
+            try:
+                resp = session.get(url, headers=headers, **kwargs)
+                transient = resp.status_code in {429, 500, 502, 503, 504} and attempt < max_attempts
+                if started is not None:
+                    self._record_page_attempt(started, f"HTTP {resp.status_code}", transient, attempt, max_attempts)
+                # The same short comment request can intermittently return 414.
+                # Pause all comment workers before retrying this cursor once.
+                if url == COMMENTS_API_URL and resp.status_code == 414 and max_attempts > 1:
+                    if self._retry_comment_414(kwargs.get("params") or {}, attempt):
+                        self._log(f"{retry_label} 返回 HTTP 414，稍后重试当前页。")
+                        continue
+                if transient:
+                    self._log(f"{retry_label} 临时失败 HTTP {resp.status_code}，重试 {attempt}/{max_attempts - 1}。")
+                    self._wait(min(8.0, 0.8 * attempt * attempt))
+                    continue
+                return resp
+            except requests.RequestException as err:
+                if started is not None:
+                    self._record_page_attempt(started, type(err).__name__, attempt < max_attempts, attempt, max_attempts)
+                last_error = err
+                if attempt >= max_attempts:
+                    break
+                self._log(f"{retry_label} 网络中断，重试 {attempt}/{max_attempts - 1}：{err}")
+                session.close()
+                self._wait(min(8.0, 0.8 * attempt * attempt))
+        raise CrawlError(f"{retry_label} 请求失败：{last_error}") from last_error
+
+    def _progress(self, stage, current, total, message, percent=None):
+        if self.stage_progress:
+            self.stage_progress(stage, current, total, message, percent)
+        self._log(message)
+
     def _log(self, message: str) -> None:
         if self.progress_callback:
             self.progress_callback(message)
@@ -133,11 +316,21 @@ class WeiboSuperTopicCrawler:
             self.stage_callback(stage, posts)
 
     def crawl(self, config: CrawlConfig) -> list[dict]:
+        self.page_timings.clear()
+        self._failed_first_pages.clear()
+        self._comment_resume_at = 0.0
+        requested_mode = str(config.report_mode or "").strip().lower()
+        if requested_mode == ACTIVITY_REPORT_MODE:
+            from modules.activity_pipeline import ActivityPipeline
+            return ActivityPipeline(self).crawl(config)
         topic_id = parse_super_topic_id(config.super_topic)
         if not topic_id:
             raise CrawlError("无法从输入中解析超话ID，请确认链接格式。")
         if not self.cookie:
             raise CrawlError("Cookie 为空。请先从已登录的微博页面复制 Cookie。")
+
+        self.report_mode = requested_mode if requested_mode in {"monthly", ACTIVITY_REPORT_MODE} else "weekly"
+        self.report_title = build_report_title(self.topic_name, config.super_topic, self.report_mode)
 
         referer = f"https://weibo.com/p/{topic_id}/super_index"
         use_fixed_window = bool(config.window_start and config.window_end)
@@ -162,31 +355,48 @@ class WeiboSuperTopicCrawler:
             )
 
         all_posts: list[dict] = []
-        seen_post_ids: set[str] = set()
+        seen_post_keys: set[str] = set()
         last_page_sig: tuple[str, ...] | None = None
         consecutive_same_pages = 0
+        monthly_pages_seen: set[tuple[str, tuple[str, ...]]] = set()
+        repeated_cursor_pages = 0
         no_new_hit_streak = 0
+        no_window_page_streak = 0
+        latest_flow_reached_window = False
         use_chaohua_api = False
+        chaohua_latest_flow = False
         chaohua_next_params: dict[str, Any] | None = None
-        page_limit = max(1, min(int(config.max_pages or 80), 80))
-        if page_limit < int(config.max_pages or 80):
-            self._log(f"按周报抓取规则，本次最多翻到第 {page_limit} 页。")
+        page_limit = None if self.report_mode in {"monthly", ACTIVITY_REPORT_MODE} else max(1, int(config.max_pages or 80))
+        if page_limit is None:
+            self._log("月刊抓取不设页数上限；到达所选月份后，连续5页没有窗口内帖子才停止。")
 
-        for page in range(1, page_limit + 1):
-            self._log(f"抓取第 {page} 页...")
+        page = 0
+        while True:
+            page += 1
+            percent = min(60.0, 5 + page * 1.5) if page_limit is None else min(60.0, page * 60 / page_limit)
+            label = "最新流" if use_chaohua_api else "超话"
+            self._progress("crawl", page, page_limit or 0, f"{label}抓取第 {page} 页...", percent)
+            page_started = time.monotonic()
             if use_chaohua_api:
                 if page > 1 and not chaohua_next_params:
                     self._log("新版超话接口没有更多页，停止翻页。")
                     break
-                page_data = self._fetch_chaohua_page(topic_id, chaohua_next_params or _chaohua_initial_params(topic_id))
+                page_data = self._timed_page(
+                    "最新流", page, self._fetch_chaohua_page, topic_id, chaohua_next_params or _chaohua_initial_params(topic_id),
+                    total=page_limit or 0, percent=percent,
+                )
                 self._apply_chaohua_topic_name(page_data, config.super_topic)
                 page_posts = _chaohua_parse_posts_from_json(page_data)
+                chaohua_latest_flow = _chaohua_is_latest_flow(page_data)
                 chaohua_next_params = _chaohua_next_params(topic_id, page_data)
             else:
-                page_html = self._fetch_super_index_page(referer, page)
+                page_html = self._timed_page(
+                    "超话网页", page, self._fetch_super_index_page, referer, page,
+                    total=page_limit or 0, percent=percent,
+                )
                 if not self.topic_name:
                     self.topic_name = extract_super_topic_name(page_html, config.super_topic)
-                    self.report_title = build_report_title(self.topic_name, config.super_topic)
+                    self.report_title = build_report_title(self.topic_name, config.super_topic, self.report_mode)
                     if self.topic_name:
                         self._log(f"已识别超话名称：{self.topic_name}")
                 try:
@@ -195,22 +405,28 @@ class WeiboSuperTopicCrawler:
                 except (ValueError, CrawlError):
                     if page != 1 or "FM.view(" in page_html:
                         raise
-                    self._log("旧版 FM.view 数据块不存在，切换新版超话接口。")
+                    self._log("旧版 FM.view 数据块不存在，切换新版超话接口（最新时间流）。")
                     use_chaohua_api = True
-                    page_data = self._fetch_chaohua_page(topic_id, _chaohua_initial_params(topic_id))
+                    page_started = time.monotonic()
+                    page_data = self._timed_page(
+                        "最新流", page, self._fetch_chaohua_page, topic_id, _chaohua_initial_params(topic_id),
+                        total=page_limit or 0, percent=percent,
+                    )
                     self._apply_chaohua_topic_name(page_data, config.super_topic)
                     page_posts = _chaohua_parse_posts_from_json(page_data)
+                    chaohua_latest_flow = _chaohua_is_latest_flow(page_data)
+                    if not chaohua_latest_flow:
+                        self._log("新版接口未确认最新时间流，将继续使用兼容停页规则。")
                     chaohua_next_params = _chaohua_next_params(topic_id, page_data)
             if not page_posts:
                 self._log("本页没有帖子数据，停止翻页。")
                 break
 
+            self._observe_topic_levels(page_posts)
+
             # 用整页签名做“连续重复页”判断，避免仅比较前几条导致误判提前停页
-            sig = tuple(
-                str(post.get("post_id", "")).strip()
-                for post in page_posts
-                if str(post.get("post_id", "")).strip()
-            )
+            identities = [post_identity_keys(post) for post in page_posts]
+            sig = tuple(min(keys) for keys in identities if keys)
             if sig and last_page_sig == sig:
                 consecutive_same_pages += 1
                 self._log(f"检测到重复页内容（连续{consecutive_same_pages + 1}页相同），本页只做去重，不作为停页依据。")
@@ -218,12 +434,26 @@ class WeiboSuperTopicCrawler:
                 consecutive_same_pages = 0
             last_page_sig = sig if sig else last_page_sig
 
+            # A monthly run has no page cap. Identical content alone is valid,
+            # but repeatedly cycling through the same page/cursor pairs is not.
+            if self.report_mode == "monthly" and chaohua_next_params and sig:
+                key = (json.dumps(chaohua_next_params, sort_keys=True), sig)
+                repeated_cursor_pages = repeated_cursor_pages + 1 if key in monthly_pages_seen else 0
+                monthly_pages_seen.add(key)
+                if repeated_cursor_pages >= LATEST_FLOW_NO_WINDOW_PAGE_LIMIT:
+                    warning = "最新流连续 5 页重复返回相同的帖子和翻页参数，已停止该流，月刊抓取范围未确认完整。"
+                    self.warnings.append(warning)
+                    self._log(warning)
+                    break
+
             page_recent = 0
             page_kept = 0
-            for post in page_posts:
-                post_id = str(post.get("post_id") or "").strip()
+            page_bucket_times: list[datetime] = []
+            for post, post_keys in zip(page_posts, identities):
                 post_dt = parse_publish_datetime(str(post.get("publish_time") or ""))
                 bucket_dt = _apply_carryover_bucket(post_dt, carryover_hours)
+                if bucket_dt is not None:
+                    page_bucket_times.append(bucket_dt)
 
                 if bucket_dt and window_start <= bucket_dt < window_end:
                     page_recent += 1
@@ -231,21 +461,40 @@ class WeiboSuperTopicCrawler:
                 keep = bucket_dt is not None and window_start <= bucket_dt < window_end
                 if not keep:
                     continue
-                if post_id and post_id in seen_post_ids:
+                if post_keys and post_keys.intersection(seen_post_keys):
                     continue
-                if post_id:
-                    seen_post_ids.add(post_id)
+                seen_post_keys.update(post_keys)
                 all_posts.append(post)
                 page_kept += 1
 
             if use_fixed_window:
-                self._log(f"第 {page} 页读取 {len(page_posts)} 条，窗口内命中 {page_recent} 条，新增 {page_kept} 条。")
+                self._progress("crawl", page, page_limit or 0, f"第 {page} 页读取 {len(page_posts)} 条，窗口内命中 {page_recent} 条，新增 {page_kept} 条。", percent)
             else:
-                self._log(f"第 {page} 页读取 {len(page_posts)} 条，近 {config.days_window} 天命中 {page_recent} 条，新增 {page_kept} 条。")
+                self._progress("crawl", page, page_limit or 0, f"第 {page} 页读取 {len(page_posts)} 条，近 {config.days_window} 天命中 {page_recent} 条，新增 {page_kept} 条。", percent)
 
-            # 停页规则：连续5页没有“时间窗口内的新增帖子”才停止。
-            # 如果接口反复返回同一批窗口内帖子，只计为重复命中，不重置停页计数。
-            if page_kept == 0:
+            if chaohua_latest_flow:
+                if page_recent > 0:
+                    latest_flow_reached_window = True
+                elif page_bucket_times and max(page_bucket_times) < window_end:
+                    latest_flow_reached_window = True
+
+                if latest_flow_reached_window and page_recent == 0:
+                    no_window_page_streak += 1
+                    self._log(
+                        "最新时间流连续无时间窗口命中页："
+                        f"{no_window_page_streak}/{LATEST_FLOW_NO_WINDOW_PAGE_LIMIT}"
+                    )
+                else:
+                    no_window_page_streak = 0
+
+                if no_window_page_streak >= LATEST_FLOW_NO_WINDOW_PAGE_LIMIT:
+                    self._log("已连续5页无时间窗口命中帖子，停止翻页。")
+                    break
+
+            # 推荐流兼容规则：连续5页没有“时间窗口内的新增帖子”才停止。
+            # 最新时间流在尚未翻到历史统计窗口前不能套用该规则，否则会提前漏掉整周数据。
+            should_count_no_new = not chaohua_latest_flow
+            if page_kept == 0 and should_count_no_new:
                 no_new_hit_streak += 1
                 if page_recent > 0:
                     self._log(f"本页窗口内帖子均已收集，连续无新增命中页：{no_new_hit_streak}/5")
@@ -253,6 +502,9 @@ class WeiboSuperTopicCrawler:
                     self._log(f"连续无新增命中页：{no_new_hit_streak}/5")
             else:
                 no_new_hit_streak = 0
+
+            if chaohua_latest_flow and not latest_flow_reached_window:
+                self._log("当前仍晚于统计窗口，继续沿最新时间流向前翻页。")
 
             if no_new_hit_streak >= 5:
                 self._log("已连续5页没有时间窗口内的新增帖子，停止翻页。")
@@ -262,11 +514,71 @@ class WeiboSuperTopicCrawler:
                 self._log("新版超话接口没有更多页，停止翻页。")
                 break
 
-            if page >= page_limit:
-                self._log(f"已翻到最大页数 {page_limit}，停止抓取。")
+            if page_limit is not None and page >= page_limit:
+                warning = f"已翻到最大页数 {page_limit}，接口仍有下一页；本次发现范围未确认完整，可提高最大页数继续抓取。"
+                self.warnings.append(warning)
+                self._log(warning)
                 break
 
-            time.sleep(max(config.pause_seconds, 0))
+            # Measure the configured interval between page starts, including
+            # time already spent waiting for and parsing the current response.
+            self._wait(config.pause_seconds - (time.monotonic() - page_started))
+
+        fresh_primary_count = len(all_posts)
+        secondary_count = 0
+        if use_chaohua_api:
+            try:
+                secondary_posts = self._collect_secondary_chaohua_posts(
+                    topic_id=topic_id,
+                    config=config,
+                    window_start=window_start,
+                    window_end=window_end,
+                    carryover_hours=carryover_hours,
+                    seen_post_keys=seen_post_keys,
+                    page_limit=page_limit,
+                )
+                all_posts.extend(secondary_posts)
+                secondary_count = len(secondary_posts)
+                self._log(f"推荐补充流新增 {secondary_count} 条窗口内帖子。")
+            except JobCancelled:
+                raise
+            except Exception as err:
+                warning = f"推荐补充流抓取失败，已保留最新流结果：{type(err).__name__}: {err}"
+                self.warnings.append(warning)
+                self._log(f"注意：{warning}")
+
+        fresh_total = len(all_posts)
+        archive_added = 0
+        if self.post_archive_reader:
+            try:
+                archived_posts = self.post_archive_reader(topic_id)
+                for post in archived_posts:
+                    if not isinstance(post, dict):
+                        continue
+                    post_dt = parse_publish_datetime(str(post.get("publish_time") or ""))
+                    bucket_dt = _apply_carryover_bucket(post_dt, carryover_hours)
+                    if bucket_dt is None or not (window_start <= bucket_dt < window_end):
+                        continue
+                    post_keys = post_identity_keys(post)
+                    if post_keys and post_keys.intersection(seen_post_keys):
+                        continue
+                    seen_post_keys.update(post_keys)
+                    all_posts.append(post)
+                    archive_added += 1
+                if archive_added:
+                    self._log(f"本地帖子归档补回 {archive_added} 条本次在线接口未返回的窗口内帖子。")
+            except Exception as err:
+                warning = f"本地帖子归档读取失败：{type(err).__name__}: {err}"
+                self.warnings.append(warning)
+                self._log(f"注意：{warning}")
+
+        if archive_added and fresh_total < max(20, int(len(all_posts) * 0.65)):
+            warning = (
+                f"本次在线接口仅返回 {fresh_total} 条，归档补回 {archive_added} 条；"
+                "微博时间流存在明显轮换，最终结果已使用在线数据与本地归档的并集。"
+            )
+            self.warnings.append(warning)
+            self._log(f"注意：{warning}")
 
         if not all_posts:
             if use_fixed_window:
@@ -277,39 +589,194 @@ class WeiboSuperTopicCrawler:
                 f"未抓到近 {config.days_window} 天帖子。可能是 Cookie 失效，或超话近 {config.days_window} 天无数据。"
             )
 
+        deduped_posts = deduplicate_posts(all_posts)
+        if len(deduped_posts) != len(all_posts):
+            self._log(f"最终去重：移除 {len(all_posts) - len(deduped_posts)} 条重复帖子。")
+        all_posts = deduped_posts
+
+        if self.post_archive_writer:
+            try:
+                archive_result = self.post_archive_writer(
+                    topic_id,
+                    all_posts,
+                    {
+                        "report_mode": self.report_mode,
+                        "window_start": window_start.strftime("%Y-%m-%d %H:%M:%S"),
+                        "window_end": window_end.strftime("%Y-%m-%d %H:%M:%S"),
+                        "latest_flow_count": fresh_primary_count,
+                        "recommend_added_count": secondary_count,
+                        "fresh_total_count": fresh_total,
+                        "archive_recovered_count": archive_added,
+                        "activity_tag_search_count": 0,
+                        "combined_count": len(all_posts),
+                    },
+                )
+                if isinstance(archive_result, dict):
+                    self._log(
+                        "帖子归档已更新："
+                        f"累计 {int(archive_result.get('after', 0) or 0)} 条，"
+                        f"本次新增 {int(archive_result.get('added', 0) or 0)} 条。"
+                    )
+            except Exception as err:
+                warning = f"本地帖子归档写入失败：{type(err).__name__}: {err}"
+                self.warnings.append(warning)
+                self._log(f"注意：{warning}")
+
         self._emit_stage_cache("posts_raw", all_posts)
-        self._log("补全帖子正文（包含疑似截断内容）...")
-        self.hydrate_full_text_posts(all_posts, max_workers=config.text_workers)
+        return self.complete_period(all_posts, config)
+
+    def record_text_coverage(self, all_posts):
+        incomplete_text = [p for p in all_posts if p.get("full_text_status") == "partial"]
+        self._emit_stage_cache("text_coverage", [
+            {k: p.get(k) for k in ("post_id", "post_url", "full_text_status", "full_text_source", "full_text_errors")}
+            for p in all_posts if p.get("full_text_status")])
+        if incomplete_text:
+            warning = f"{len(incomplete_text)} 条疑似长文未能确认补全，已保留最长实抓正文；详情见 cache/text_coverage.json。"
+            self.warnings.append(warning)
+            self._log(warning)
+
+    def complete_period(self, all_posts, config, *, hydrated=False):
+        self._progress("hydrate", 0, 0, "补全帖子正文（包含疑似截断内容）...")
+        if not hydrated:
+            self.hydrate_full_text_posts(all_posts, max_workers=config.text_workers)
+        self.record_text_coverage(all_posts)
         self._emit_stage_cache("posts_hydrated", all_posts)
 
-        self._log("开始计算评分（包含评论结构估算与时间权重）...")
+        self._progress("score", 0, 0, "开始计算评分（包含评论结构估算与时间权重）...")
         self.enrich_score_fields(all_posts, config)
 
+        return self.finalize_scores(all_posts, config)
+
+    def finalize_scores(self, all_posts, config, *, check_candidates=True):
         self._log("自动校准时间权重（目标拟合度 90%~93%）...")
         self._recalibrate_time_weight(all_posts, config)
         for _ in range(2):
-            if not self._ensure_candidate_comment_analysis(all_posts, config):
+            if not check_candidates or not self._ensure_candidate_comment_analysis(all_posts, config):
                 break
             self._recalibrate_time_weight(all_posts, config)
+        self._validate_comment_analysis_health(all_posts)
 
         all_posts.sort(key=lambda x: float(x.get("score", 0.0)), reverse=True)
         self._emit_stage_cache("posts_scored", all_posts)
         return all_posts
 
+    def _observe_topic_levels(self, posts: Iterable[dict[str, Any]]) -> None:
+        for post in posts:
+            author_id = str(post.get("author_id") or "").strip()
+            try:
+                level = int(post.get("super_topic_level"))
+            except (TypeError, ValueError):
+                continue
+            if not author_id or level < 0:
+                continue
+            source = str(post.get("super_topic_level_source") or "super_topic_feed")
+            current = self._topic_level_by_author.get(author_id)
+            if current is None or level > current[0]:
+                self._topic_level_by_author[author_id] = (level, source)
+
+    def _enrich_activity_author_levels(
+        self,
+        posts: list[dict[str, Any]],
+        topic_id: str,
+        config: CrawlConfig,
+    ) -> None:
+        self._observe_topic_levels(posts)
+        author_ids = sorted({str(post.get("author_id") or "").strip() for post in posts if str(post.get("author_id") or "").strip()})
+        missing = [author_id for author_id in author_ids if author_id not in self._topic_level_by_author]
+        if missing:
+            worker_count = _bounded_worker_count(min(config.text_workers, 4), len(missing))
+            self._log(f"补查参赛作者超话等级：{len(missing)} 人，{worker_count} 个线程。")
+            with ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="activity-level") as executor:
+                futures = {
+                    executor.submit(self._fetch_author_topic_level, author_id, topic_id): author_id
+                    for author_id in missing
+                }
+                for completed, future in enumerate(as_completed(futures), start=1):
+                    author_id = futures[future]
+                    try:
+                        level, source = future.result()
+                    except Exception as err:
+                        level, source = None, f"error:{type(err).__name__}"
+                    if level is not None:
+                        self._topic_level_by_author[author_id] = (level, source)
+                    if completed == len(missing) or completed % 10 == 0:
+                        self._log(f"作者等级补查进度 {completed}/{len(missing)}")
+
+        unknown = 0
+        fetched_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        for post in posts:
+            author_id = str(post.get("author_id") or "").strip()
+            found = self._topic_level_by_author.get(author_id)
+            if found:
+                post["super_topic_level"] = found[0]
+                post["super_topic_level_source"] = found[1]
+                post["super_topic_level_status"] = "fetched"
+                post["super_topic_level_fetched_at"] = fetched_at
+            else:
+                unknown += 1
+                post["super_topic_level"] = ""
+                post["super_topic_level_source"] = ""
+                post["super_topic_level_status"] = "需人工核验（微博未返回该作者的超话等级卡片）"
+                post["super_topic_level_fetched_at"] = fetched_at
+        if unknown:
+            unknown_authors = len(
+                {
+                    str(post.get("author_id") or post.get("user_name") or "")
+                    for post in posts
+                    if not post.get("super_topic_level_status") == "fetched"
+                }
+            )
+            warning = f"{unknown_authors} 位参赛作者的超话等级接口不可见，复核表已明确标记，不能自动认定为新人。"
+            self.warnings.append(warning)
+            self._log(f"注意：{warning}")
+
+    def _fetch_author_topic_level(self, author_id: str, topic_id: str) -> tuple[int | None, str]:
+        session = self._new_session()
+        try:
+            for page in range(1, 6):
+                resp = self._request_with_retries(
+                    session,
+                    "https://weibo.com/ajax/statuses/mymblog",
+                    params={"uid": author_id, "page": page, "feature": 0},
+                    headers={"Referer": f"https://weibo.com/u/{author_id}", "X-Requested-With": "XMLHttpRequest"},
+                    timeout=20,
+                    retry_label=f"作者 {author_id} 超话等级",
+                    max_attempts=3,
+                )
+                if resp.status_code >= 400:
+                    break
+                payload = resp.json()
+                data = payload.get("data") if isinstance(payload, dict) and isinstance(payload.get("data"), dict) else {}
+                statuses = data.get("list") if isinstance(data.get("list"), list) else []
+                if not statuses:
+                    break
+                for status in statuses:
+                    if not isinstance(status, dict):
+                        continue
+                    own_status = {key: value for key, value in status.items() if key != "retweeted_status"}
+                    level, source = extract_super_topic_level(own_status, topic_id)
+                    if level is not None:
+                        return level, f"profile_page_{page}:{source}"
+            return None, ""
+        finally:
+            session.close()
+
     def _apply_chaohua_topic_name(self, page_data: dict[str, Any], super_topic: str) -> None:
         if self.topic_name:
             return
         self.topic_name = normalize_super_topic_name(_chaohua_extract_topic_name(page_data))
-        self.report_title = build_report_title(self.topic_name, super_topic)
+        self.report_title = build_report_title(self.topic_name, super_topic, self.report_mode)
         if self.topic_name:
             self._log(f"已识别超话名称：{self.topic_name}")
 
     def _fetch_super_index_page(self, super_index_url: str, page: int) -> str:
-        resp = self.session.get(
+        resp = self._request_with_retries(
+            self.session,
             super_index_url,
             params={"page": str(page)},
             headers={"Referer": "https://weibo.com/"},
             timeout=20,
+            retry_label=f"超话页面第 {page} 页",
         )
         text = resp.text.strip()
         if "<title>Sina Visitor System</title>" in text:
@@ -319,7 +786,8 @@ class WeiboSuperTopicCrawler:
         return text
 
     def _fetch_chaohua_page(self, topic_id: str, params: dict[str, Any]) -> dict[str, Any]:
-        resp = self.session.get(
+        resp = self._request_with_retries(
+            self.session,
             CHAOHUA_API_URL,
             params=params,
             headers={
@@ -328,6 +796,7 @@ class WeiboSuperTopicCrawler:
                 "Accept": "application/json, text/plain, */*",
             },
             timeout=20,
+            retry_label="新版超话接口",
         )
         text = resp.text.strip()
         if "<title>Sina Visitor System</title>" in text or "passport.weibo.com/visitor" in resp.url:
@@ -351,9 +820,6 @@ class WeiboSuperTopicCrawler:
             return
 
         score_config = prepare_score_config(config)
-        for post in rows:
-            self._set_estimated_score_fields(post, config, score_config)
-
         comment_rows = [
             post
             for post in rows
@@ -361,110 +827,65 @@ class WeiboSuperTopicCrawler:
             and str(post.get("post_id") or "").strip()
             and str(post.get("author_id") or "").strip()
         ]
-        analysis_rows = self._select_comment_analysis_rows(comment_rows, config, score_config)
+        analysis_rows = self._select_comment_analysis_rows(comment_rows, config)
         analysis_total = len(analysis_rows)
-        skipped = len(comment_rows) - analysis_total
-        if skipped > 0:
-            self._log(f"快速评分已完成：评论结构精查 {analysis_total}/{len(comment_rows)} 条，跳过低潜力 {skipped} 条。")
-        elif comment_rows:
-            self._log(f"快速评分已完成：评论结构精查 {analysis_total}/{len(comment_rows)} 条。")
-
-        if not analysis_rows:
+        # A successful analysis already writes every score field. Only estimate
+        # for posts without a usable comment endpoint or if the worker fails.
+        pending = {id(post) for post in analysis_rows}
+        for post in rows:
+            if id(post) not in pending:
+                self._set_estimated_score_fields(post, score_config)
+        if analysis_total:
+            self._log(f"评论采集覆盖全部 {analysis_total} 条有评论的帖子（包含低互动帖子）。")
+        else:
             return
 
         worker_count = _bounded_worker_count(config.comment_workers, analysis_total)
         if worker_count == 1:
             for idx, post in enumerate(analysis_rows, start=1):
-                self._log(f"评分进度 {idx}/{analysis_total}: {post.get('post_id', '-')}")
+                self._progress("score", idx, analysis_total, f"评分进度 {idx}/{analysis_total}: {post.get('post_id', '-')}")
                 self._enrich_score_fields(post, config, score_config=score_config)
             return
 
         self._log(f"评论结构与基础评分并行处理：{worker_count} 个线程。")
-        with ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="score-enrich") as executor:
-            futures = {
-                executor.submit(self._enrich_score_fields_with_private_session, post, config, score_config): post
-                for post in analysis_rows
-            }
+        process = partial(self._enrich_score_fields, config=config, score_config=score_config)
+        with self._post_request_workers(worker_count, "score-enrich", process) as submit:
+            futures = {submit(post): post for post in analysis_rows}
             for completed, future in enumerate(as_completed(futures), start=1):
                 post = futures[future]
                 try:
                     future.result()
+                except JobCancelled:
+                    raise
                 except Exception as err:
                     self._log(
                         f"评分失败 {completed}/{analysis_total}: {post.get('post_id', '-')}, "
                         f"{type(err).__name__}: {err}"
                     )
-                    self._set_estimated_score_fields(post, config, score_config)
+                    self._set_estimated_score_fields(post, score_config)
                 if completed == analysis_total or completed % 5 == 0:
-                    self._log(f"评分进度 {completed}/{analysis_total}")
+                    self._progress("score", completed, analysis_total, f"评分进度 {completed}/{analysis_total}")
 
-    def _select_comment_analysis_rows(
-        self,
-        rows: list[dict],
-        config: CrawlConfig,
-        score_config: PreparedScoreConfig | None = None,
-    ) -> list[dict]:
-        if not rows:
-            return []
-        total = len(rows)
-        if total <= COMMENT_ANALYSIS_MIN_ROWS:
-            return rows
-        limit = min(
-            total,
-            max(
-                COMMENT_ANALYSIS_MIN_ROWS,
-                int(total * COMMENT_ANALYSIS_RATIO),
-                FINAL_COMMENT_ANALYSIS_LIMIT,
-            ),
-        )
-        ref_now = config.window_end or datetime.now()
-        score_config = score_config or prepare_score_config(config)
-        return heapq.nlargest(
-            limit,
-            rows,
-            key=lambda post: self._estimated_priority_score(post, config, ref_now, score_config),
-        )
+    def _select_comment_analysis_rows(self, rows: list[dict], config: CrawlConfig) -> list[dict]:
+        # The commenter leaderboard covers the whole time window, not a score sample.
+        return list(rows)
 
-    def _estimated_priority_score(
-        self,
-        post: dict,
-        config: CrawlConfig,
-        ref_now: datetime,
-        score_config: PreparedScoreConfig | None = None,
-    ) -> float:
-        score_config = score_config or prepare_score_config(config)
-        likes = int(post.get("likes", 0) or 0)
-        comments = int(post.get("comments", 0) or 0)
-        reposts = int(post.get("reposts", 0) or 0)
-        base = (
-            likes * score_config.likes_weight
-            + comments * score_config.comment_weight * score_config.topic_comment_factor
-            + reposts * score_config.repost_weight
-        )
-        publish_dt = parse_publish_datetime(str(post.get("publish_time") or ""))
-        return base * _calc_time_weight(publish_dt, ref_now)
-
-    def _set_estimated_score_fields(
-        self,
-        post: dict,
-        config: CrawlConfig,
-        score_config: PreparedScoreConfig | None = None,
-    ) -> None:
-        score_config = score_config or prepare_score_config(config)
+    def _set_estimated_score_fields(self, post: dict, config: CrawlConfig | PreparedScoreConfig) -> None:
         total_comments = int(post.get("comments", 0) or 0)
+        comment_factor = max(0.5, float(config.topic_comment_factor))
         publish_dt = parse_publish_datetime(str(post.get("publish_time") or ""))
         detail = calculate_score_values(
             likes=post.get("likes"),
-            comments=post.get("comments"),
+            comments=total_comments,
             author_replies=0,
             reposts=post.get("reposts"),
             publish_dt=publish_dt,
-            config=score_config,
+            config=config,
         )
 
         post["non_author_comments"] = total_comments
         post["author_replies"] = 0
-        post["topic_comment_factor"] = score_config.topic_comment_factor
+        post["topic_comment_factor"] = comment_factor
         post["base_score"] = detail.base_score
         post["time_weight"] = detail.time_weight
         post["score"] = detail.final_score
@@ -479,12 +900,13 @@ class WeiboSuperTopicCrawler:
         post["comment_analysis_done"] = total_comments <= 0
 
     def _ensure_candidate_comment_analysis(self, posts: list[dict], config: CrawlConfig) -> bool:
-        score_config = prepare_score_config(config)
+        if str(config.report_mode or "").strip().lower() == ACTIVITY_REPORT_MODE:
+            return False
         candidate_pool = _select_weekly_posts(posts, limit=FINAL_COMMENT_ANALYSIS_LIMIT)
         missing = [
             post
             for post in candidate_pool
-            if not bool(post.get("comment_analysis_done"))
+            if not bool(post.get("comment_analysis_done")) and not post.get("comment_analysis_attempted")
             and int(post.get("comments", 0) or 0) > 0
             and str(post.get("post_id") or "").strip()
             and str(post.get("author_id") or "").strip()
@@ -493,44 +915,33 @@ class WeiboSuperTopicCrawler:
             return False
 
         total = len(missing)
+        score_config = prepare_score_config(config)
         worker_count = _bounded_worker_count(config.comment_workers, total)
         self._log(f"补全候选热评与评论结构：{total} 条，{worker_count} 个线程。")
         if worker_count == 1:
             for idx, post in enumerate(missing, start=1):
                 self._enrich_score_fields(post, config, score_config=score_config)
                 if idx == total or idx % 5 == 0:
-                    self._log(f"候选评论补全进度 {idx}/{total}")
+                    self._progress("score", idx, total, f"候选评论补全进度 {idx}/{total}")
             return True
 
-        with ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="candidate-comments") as executor:
-            futures = {
-                executor.submit(self._enrich_score_fields_with_private_session, post, config, score_config): post
-                for post in missing
-            }
+        process = partial(self._enrich_score_fields, config=config, score_config=score_config)
+        with self._post_request_workers(worker_count, "candidate-comments", process) as submit:
+            futures = {submit(post): post for post in missing}
             for completed, future in enumerate(as_completed(futures), start=1):
                 post = futures[future]
                 try:
                     future.result()
+                except JobCancelled:
+                    raise
                 except Exception as err:
                     self._log(
                         f"候选评论补全失败 {completed}/{total}: {post.get('post_id', '-')}, "
                         f"{type(err).__name__}: {err}"
                     )
                 if completed == total or completed % 5 == 0:
-                    self._log(f"候选评论补全进度 {completed}/{total}")
+                    self._progress("score", completed, total, f"候选评论补全进度 {completed}/{total}")
         return True
-
-    def _enrich_score_fields_with_private_session(
-        self,
-        post: dict,
-        config: CrawlConfig,
-        score_config: PreparedScoreConfig | None = None,
-    ) -> None:
-        session = self._new_session()
-        try:
-            self._enrich_score_fields(post, config, session=session, score_config=score_config)
-        finally:
-            session.close()
 
     def _enrich_score_fields(
         self,
@@ -539,52 +950,79 @@ class WeiboSuperTopicCrawler:
         session: requests.Session | None = None,
         score_config: PreparedScoreConfig | None = None,
     ) -> None:
-        score_config = score_config or prepare_score_config(config)
         total_comments = int(post.get("comments", 0) or 0)
         author_id = str(post.get("author_id") or "")
         post_id = str(post.get("post_id") or "")
+        post_url = str(post.get("post_url") or "") or f"https://weibo.com/detail/{post_id}"
 
         author_replies = 0
+        non_author_comments = max(0, total_comments)
         top_comments: list[dict] = []
         all_comments: list[dict] = []
         analysis_ok = total_comments <= 0
         if total_comments > 0 and post_id and author_id:
             try:
-                comment_analysis = self._read_comment_cache(post_id)
+                comment_analysis = self._read_comment_cache(post_id, expected_total_comments=total_comments)
                 if comment_analysis is None:
+                    if self._comment_auth_failed.is_set():
+                        raise CommentAuthError("评论接口登录态已失效（ok=-100）")
                     comment_analysis = self._analyze_comments(
                         post_id=post_id,
                         author_id=author_id,
-                        page_limit=min(config.comment_page_limit, max(1, math.ceil(total_comments / 20))),
+                        page_limit=config.comment_page_limit,
+                        expected_total_comments=total_comments,
+                        referer_url=post_url,
                         session=session,
                     )
                     self._write_comment_cache(post_id, comment_analysis)
                 else:
                     self._log(f"已读取评论缓存：{post_id}")
+                total_comments = max(total_comments, int(comment_analysis.get("declared_total") or 0))
+                post["comments"] = total_comments
                 author_replies = int(comment_analysis.get("author_replies", 0) or 0)
+                non_author_comments = int(
+                    comment_analysis.get("non_author_comments", max(0, total_comments - author_replies)) or 0
+                )
+                post["non_author_comments_captured"] = int(
+                    comment_analysis.get("non_author_comments_captured", non_author_comments) or 0
+                )
+                post["unresolved_comment_count"] = int(comment_analysis.get("unresolved_comment_count", 0) or 0)
                 top_comments = list(comment_analysis.get("top_comments", []) or [])
                 all_comments = list(comment_analysis.get("all_comments", []) or [])
-                analysis_ok = True
-            except Exception:
+                analysis_ok = comment_analysis.get("status") == "complete"
+                post["comment_status"] = comment_analysis.get("status", "partial")
+                post["comment_pagination_audit"] = comment_analysis.get("pagination_audit", [])
+                post["comment_errors"] = comment_analysis.get("errors", [])
+                post.pop("comment_analysis_error", None)
+            except JobCancelled:
+                raise
+            except Exception as err:
                 # 评论结构接口不稳定时，不让整批任务失败
                 author_replies = 0
                 top_comments = []
                 all_comments = []
+                if isinstance(err, CommentAuthError):
+                    self._comment_auth_failed.set()
+                post["comment_analysis_error"] = str(err)
+                self._log(f"评论结构解析失败：{post_id}，{type(err).__name__}: {err}")
 
-        non_author_comments = max(0, total_comments - author_replies)
+        if not analysis_ok and not all_comments:
+            non_author_comments = max(0, total_comments - author_replies)
+        comment_factor = max(0.5, float(config.topic_comment_factor))
         publish_dt = parse_publish_datetime(str(post.get("publish_time") or ""))
         detail = calculate_score_values(
             likes=post.get("likes"),
-            comments=post.get("comments"),
+            comments=total_comments,
             author_replies=author_replies,
             reposts=post.get("reposts"),
             publish_dt=publish_dt,
-            config=score_config,
+            config=score_config or config,
+            non_author_override=non_author_comments,
         )
 
         post["non_author_comments"] = non_author_comments
         post["author_replies"] = author_replies
-        post["topic_comment_factor"] = score_config.topic_comment_factor
+        post["topic_comment_factor"] = comment_factor
         post["base_score"] = detail.base_score
         post["time_weight"] = detail.time_weight
         post["score"] = detail.final_score
@@ -596,234 +1034,434 @@ class WeiboSuperTopicCrawler:
         post["top_comments_data"] = top_comments
         post["all_comments_data"] = all_comments
         post["comment_image_urls"] = " | ".join(_collect_top_comment_image_urls(top_comments))
+        post["comment_analysis_attempted"] = True
         post["comment_analysis_done"] = analysis_ok
 
-    def _read_comment_cache(self, post_id: str) -> dict | None:
+    def _read_comment_cache(self, post_id: str, expected_total_comments: int = 0) -> dict | None:
         if not self.comment_cache_reader:
             return None
+        def accept(data):
+            return reusable(data, expected_total_comments, post_id, self._log)
+
         try:
-            data = self.comment_cache_reader(post_id)
+            reader = self.comment_cache_reader
+            store = getattr(reader, "__self__", None)
+            if isinstance(store, CacheStore) and reader == store.read_comment_cache:
+                return reader(post_id, accept=accept)
+            data = reader(post_id)
+        except JobCancelled:
+            raise
         except Exception as err:
             self._log(f"评论缓存无效，重新请求：{post_id}，{type(err).__name__}: {err}")
             return None
-        if not isinstance(data, dict):
-            return None
-        required = {"author_replies", "top_comments", "all_comments"}
-        if not required.issubset(data):
-            self._log(f"评论缓存无效，重新请求：{post_id}")
-            return None
-        return data
+        return data if accept(data) else None
+
+    def _collect_secondary_chaohua_posts(
+        self,
+        topic_id: str,
+        config: CrawlConfig,
+        window_start: datetime,
+        window_end: datetime,
+        carryover_hours: int,
+        seen_post_keys: set[str],
+        page_limit: int | None,
+    ) -> list[dict]:
+        """Collect a second, independently curated feed and union it with the latest flow."""
+        self._log("开始抓取推荐补充流，用于补齐微博最新流的轮换缺口。")
+        params: dict[str, Any] | None = _chaohua_initial_params(topic_id, flow="recommend")
+        rows: list[dict] = []
+        no_new_streak = 0
+        flow_seen_keys: set[str] = set()
+        page = 0
+        while params:
+            page += 1
+            if page_limit is not None and page > page_limit:
+                warning = f"推荐补充流达到最大页数 {page_limit}，接口仍有下一页；发现范围未确认完整。"
+                self.warnings.append(warning)
+                self._log(warning)
+                break
+            percent = min(96.0, 60 + (page if page_limit is None else page * 36 / page_limit))
+            self._progress("crawl", page, page_limit or 0, f"推荐补充流第 {page} 页...", percent)
+            page_started = time.monotonic()
+            payload = self._timed_page(
+                "推荐补充流", page, self._fetch_chaohua_page, topic_id, params,
+                total=page_limit or 0, percent=percent,
+            )
+            self._apply_chaohua_topic_name(payload, config.super_topic)
+            page_posts = _chaohua_parse_posts_from_json(payload)
+            if not page_posts:
+                self._log("推荐补充流本页没有帖子数据，停止翻页。")
+                break
+            self._observe_topic_levels(page_posts)
+
+            page_recent = 0
+            page_kept = 0
+            flow_fresh = 0
+            for post in page_posts:
+                post_dt = parse_publish_datetime(str(post.get("publish_time") or ""))
+                bucket_dt = _apply_carryover_bucket(post_dt, carryover_hours)
+                if bucket_dt is None or not (window_start <= bucket_dt < window_end):
+                    continue
+                page_recent += 1
+                post_keys = post_identity_keys(post)
+                # Overlap with the primary feed says nothing about whether
+                # this independent feed has reached the end of its window.
+                if post_keys and not post_keys.intersection(flow_seen_keys):
+                    flow_fresh += 1
+                    flow_seen_keys.update(post_keys)
+                if post_keys and post_keys.intersection(seen_post_keys):
+                    continue
+                seen_post_keys.update(post_keys)
+                rows.append(post)
+                page_kept += 1
+
+            self._log(
+                f"推荐补充流第 {page} 页读取 {len(page_posts)} 条，"
+                f"窗口内命中 {page_recent} 条，新增 {page_kept} 条。"
+            )
+            no_new_streak = no_new_streak + 1 if flow_fresh == 0 else 0
+            if page >= SECONDARY_FLOW_MIN_PAGES and no_new_streak >= LATEST_FLOW_NO_WINDOW_PAGE_LIMIT:
+                self._log("推荐补充流已连续5页没有窗口内新增帖子，停止翻页。")
+                break
+
+            params = _chaohua_next_params(topic_id, payload, flow="recommend")
+            if not params:
+                self._log("推荐补充流没有更多页，停止翻页。")
+                break
+            self._wait(config.pause_seconds - (time.monotonic() - page_started))
+        return rows
 
     def _write_comment_cache(self, post_id: str, data: dict) -> None:
         if not self.comment_cache_writer:
             return
         try:
             self.comment_cache_writer(post_id, data)
+        except JobCancelled:
+            raise
         except Exception as err:
             self._log(f"评论缓存写入失败：{post_id}，{type(err).__name__}: {err}")
 
+    def _fetch_comment_page(
+        self,
+        http: requests.Session,
+        post_id: str,
+        author_id: str,
+        max_id: str,
+        preferred_flow: str | None,
+        referer_url: str,
+    ) -> tuple[dict | None, str | None, str]:
+        flow_candidates = [preferred_flow] if preferred_flow is not None else ["1", "0", ""]
+        for flow in ("1", "0", ""):
+            if flow not in flow_candidates:
+                flow_candidates.append(flow)
+
+        last_error = ""
+        for flow in flow_candidates:
+            payload, error = self._fetch_comment_page_for_flow(
+                http=http,
+                object_id=post_id,
+                author_id=author_id,
+                max_id=max_id,
+                flow=flow,
+                referer_url=referer_url,
+                is_reply=False,
+            )
+            if payload is not None:
+                data = _extract_comment_roots(payload)
+                if data or max_id != "0":
+                    return payload, flow or None, ""
+                last_error = f"评论 data 为空(flow={flow or 'none'})"
+            else:
+                last_error = error
+
+        return None, preferred_flow, last_error
+
+    def _fetch_comment_page_for_flow(
+        self,
+        http: requests.Session,
+        object_id: str,
+        author_id: str,
+        max_id: str,
+        flow: str,
+        referer_url: str,
+        is_reply: bool,
+    ) -> tuple[dict | None, str]:
+        params = {
+            "id": object_id,
+            "uid": author_id,
+            "is_reload": "1" if max_id == "0" else "0",
+            "is_show_bulletin": "2",
+            "is_mix": "1" if is_reply else "0",
+            "fetch_level": "1" if is_reply else "0",
+            "locale": "zh-CN",
+            "count": "20",
+        }
+        if flow and not is_reply:
+            params["flow"] = flow
+        if max_id != "0":
+            params["max_id"] = max_id
+
+        try:
+            resp = self._request_with_retries(
+                http,
+                COMMENTS_API_URL,
+                params=params,
+                headers={
+                    "Referer": referer_url or f"https://weibo.com/detail/{object_id}",
+                    "Origin": "https://weibo.com",
+                    "X-Requested-With": "XMLHttpRequest",
+                    "Accept": "application/json, text/plain, */*",
+                },
+                timeout=20,
+                retry_label=f"{'楼中楼' if is_reply else '评论'}接口 {object_id}",
+                max_attempts=3,
+            )
+        except JobCancelled:
+            raise
+        except Exception as err:
+            return None, f"请求异常 {type(err).__name__}: {err}"
+        if resp.status_code >= 400:
+            return None, f"HTTP {resp.status_code}"
+        try:
+            payload = resp.json()
+        except Exception as err:
+            return None, f"JSON 解析失败 {type(err).__name__}: {err}"
+        if not isinstance(payload, dict):
+            return None, "返回不是 JSON 对象"
+        try:
+            status = int(payload.get("ok") or 0)
+        except (TypeError, ValueError):
+            return None, "评论接口返回的 ok 字段无效"
+        if status == -100:
+            raise CommentAuthError("评论接口返回 ok=-100，Cookie 登录态失效或触发访问限制")
+        if status != 1:
+            return None, f"ok={payload.get('ok')}"
+        return payload, ""
+
+    def _validate_comment_analysis_health(self, posts: list[dict]) -> None:
+        rows = [
+            post
+            for post in posts
+            if int(post.get("comments", 0) or 0) > 0
+            and str(post.get("post_id") or "").strip()
+            and str(post.get("author_id") or "").strip()
+        ]
+        if not rows:
+            return
+        analyzed = [post for post in rows if post.get("all_comments_data") or post.get("comment_analysis_done")]
+        failed = [post for post in rows if str(post.get("comment_analysis_error") or "").strip()]
+        self._emit_stage_cache("comment_coverage", [
+            {"post_id": p.get("post_id"), "declared_total": p.get("comments", 0),
+             "captured_count": len(p.get("all_comments_data") or []),
+             "status": p.get("comment_status", "not_collected"),
+             "unresolved_comment_count": p.get("unresolved_comment_count"),
+             "errors": p.get("comment_errors") or ([p["comment_analysis_error"]] if p.get("comment_analysis_error") else []),
+             "pagination_audit": p.get("comment_pagination_audit", [])} for p in rows])
+        if self._comment_auth_failed.is_set():
+            raise CrawlError(
+                "评论接口返回 ok=-100，当前 Cookie 的评论访问登录态已失效或触发限制。"
+                "请重新从已登录浏览器读取 Cookie 后再运行。"
+            )
+        affected = sum(has_comment_414(post) for post in rows)
+        if affected:
+            warning = f"{affected} 条帖子采集评论时遇到 HTTP 414，未取得的评论可在历史任务中补抓。"
+            self.warnings.append(warning)
+            self._log(warning)
+        if not analyzed and failed:
+            raise CrawlError(
+                "本次评论分析全部失败，已停止生成空评论榜。"
+                + ("评论接口返回 HTTP 414，请稍后从本次任务缓存继续。" if affected else
+                   "请检查 Cookie 后重试，帖子抓取缓存仍保留在本次运行目录中。")
+            )
+        if failed:
+            warning = f"{len(failed)} 条帖子的评论未能采集，评论榜只统计已取得的评论，详见 cache/comment_coverage.json。"
+            self.warnings.append(warning)
+            self._log(f"注意：{warning}")
+        declared = sum(int(post.get("comments", 0) or 0) for post in rows)
+        captured = sum(len(post.get("all_comments_data") or []) for post in analyzed)
+        partial = sum(p.get("comment_status") == "partial" for p in rows)
+        if partial:
+            warning = f"{partial} 条帖子的评论有数量差额或翻页缺口，详见 cache/comment_coverage.json；下次运行会重新请求这些不完整缓存。"
+            self.warnings.append(warning)
+            self._log(warning)
+        if declared > 0:
+            coverage = min(1.0, captured / declared)
+            self._log(f"评论抓取覆盖率：{captured}/{declared}（{coverage * 100:.1f}%）。")
+            if coverage < 0.90:
+                warning = (
+                    f"评论抓取覆盖率仅 {coverage * 100:.1f}%（{captured}/{declared}），"
+                    "评论榜可能仍受删除评论或微博接口不可见回复影响。"
+                )
+                self.warnings.append(warning)
+                self._log(f"注意：{warning}")
+
     def _recalibrate_time_weight(self, posts: list[dict], config: CrawlConfig) -> None:
-        rows = list(posts)
-        if len(rows) < 12:
-            return
-
-        # 只用周报候选帖评估拟合，和实际Top15逻辑保持一致
-        row_meta: list[tuple[dict, float, datetime | None, str, float | None]] = []
-        all_dist: Counter[str] = Counter()
-        ref_now = config.window_end or datetime.now()
-        for row in rows:
-            publish_time = str(row.get("publish_time", "") or "")
-            dt = parse_publish_datetime(publish_time)
-            date_key = _date_key_from_publish_time(publish_time, dt)
-            base_score = float(row.get("base_score", row.get("score", 0.0)) or 0.0)
-            age_ratio = _time_age_ratio(dt, ref_now)
-            row_meta.append((row, base_score, dt, date_key, age_ratio))
-            all_dist[date_key] += 1
-
-        candidate_meta = [item for item in row_meta if not _should_skip_weekly_post(item[0])]
-        candidate_rows = [item[0] for item in candidate_meta]
-        if len(candidate_rows) < 12:
-            return
-
-        if not all_dist:
-            return
-
-        # 扩大强度搜索范围，给近一周这类“沉淀不足窗口”更充分的校准空间
-        strengths = [x / 100.0 for x in range(0, 121, 5)]  # 0.00 ~ 1.20
-        top_n = min(15, len(candidate_rows))
-        target_low, target_high = 0.90, 0.93
-        target_mid = (target_low + target_high) / 2.0
-
-        results: list[dict] = []
-        for strength in strengths:
-            picked = heapq.nlargest(
-                top_n,
-                (
-                    (base_score * _time_weight_from_age_ratio(age_ratio, strength), date_key, row)
-                    for row, base_score, _dt, date_key, age_ratio in candidate_meta
-                ),
-                key=lambda x: x[0],
-            )
-            picked_dist = Counter(item[1] for item in picked)
-            fit_info = _calc_date_distribution_fit(all_dist, picked_dist)
-            fit_score = float(fit_info.get("fit_score", 0.0) or 0.0)
-            avg_score = sum(item[0] for item in picked) / max(1, top_n)
-            in_range = target_low <= fit_score <= target_high
-            results.append(
-                {
-                    "strength": strength,
-                    "fit_score": fit_score,
-                    "avg_score": avg_score,
-                    "in_range": in_range,
-                    "fit_gap": abs(fit_score - target_mid),
-                }
-            )
-
-        if not results:
-            return
-
-        best = sorted(
-            results,
-            key=lambda x: (
-                0 if x["in_range"] else 1,
-                x["fit_gap"],
-                -float(x["avg_score"]),
-            ),
-        )[0]
-
-        # 兜底：若没有任何候选进入目标区间，则优先取拟合度最高者
-        if not any(bool(x["in_range"]) for x in results):
-            best = sorted(
-                results,
-                key=lambda x: (
-                    -float(x["fit_score"]),
-                    -float(x["avg_score"]),
-                ),
-            )[0]
-            best_fit = max(float(x["fit_score"]) for x in results)
-            self._log(
-                "注意：当前窗口仅靠时间权重难以达到目标拟合区间，"
-                f"本次可达到的最高预估拟合度为 {best_fit * 100:.2f}%"
-            )
-
-        chosen_strength = float(best["strength"])
-        for row, base_score, _dt, _date_key, age_ratio in row_meta:
-            w = _time_weight_from_age_ratio(age_ratio, chosen_strength)
-            row["time_weight"] = round(w, 4)
-            row["score"] = round(base_score * w, 4)
-
-        self._log(
-            "时间权重校准完成："
-            f"strength={chosen_strength:.2f}，"
-            f"预估拟合度={float(best['fit_score']) * 100:.2f}%"
-        )
+        recalibrate(posts, config, self._log)
 
     def _analyze_comments(
         self,
         post_id: str,
         author_id: str,
         page_limit: int,
+        expected_total_comments: int = 0,
+        referer_url: str = "",
         session: requests.Session | None = None,
     ) -> dict:
         http = session or self.session
-        max_id = "0"
-        seen_root_ids: set[str] = set()
-        seen_comment_ids: set[str] = set()
-        root_reply_counts: dict[str, int] = {}
-        comment_candidates: list[dict] = []
+        comment_candidates: dict[str, dict[str, Any]] = {}
+        root_meta: dict[str, dict[str, Any]] = {}
+        reply_ids_by_root: dict[str, set[str]] = {}
+        flows_used: list[str] = []
+        errors: list[str] = []
 
-        for _ in range(max(1, page_limit)):
-            params = {
-                "id": post_id,
-                "is_reload": "1",
-                "is_show_bulletin": "2",
-                "is_mix": "0",
-                "flow": "1",
-                "count": "20",
-            }
-            if max_id != "0":
-                params["max_id"] = max_id
+        def add_comment(comment: dict[str, Any], root_id: str = "", is_reply: bool = False) -> None:
+            candidate = _comment_candidate_from_api(comment)
+            comment_id = str(comment.get("idstr") or comment.get("id") or "").strip()
+            identity = comment_id or _comment_fallback_identity(candidate, root_id)
+            if not identity:
+                return
+            candidate["comment_id"] = comment_id
+            candidate["root_id"] = root_id
+            candidate["is_reply"] = is_reply
+            existing = comment_candidates.get(identity)
+            if existing is None or int(candidate.get("like_counts", 0) or 0) > int(existing.get("like_counts", 0) or 0):
+                comment_candidates[identity] = candidate
+            if is_reply and root_id:
+                reply_ids_by_root.setdefault(root_id, set()).add(identity)
 
-            resp = http.get(
-                COMMENTS_API_URL,
-                params=params,
-                headers={"Referer": f"https://weibo.com/detail/{post_id}", "Origin": "https://weibo.com"},
-                timeout=20,
-            )
-            if resp.status_code >= 400:
-                break
-
-            payload = resp.json()
-            if int(payload.get("ok", 0) or 0) != 1:
-                break
-
-            data = payload.get("data") or []
-            if not isinstance(data, list) or not data:
-                break
-
-            for root in data:
-                root_comment_id = str(root.get("id") or "")
-                if root_comment_id and root_comment_id not in seen_comment_ids:
-                    seen_comment_ids.add(root_comment_id)
-                    comment_candidates.append(
-                        {
-                            "user_name": str(((root.get("user") or {}).get("screen_name")) or ""),
-                            "like_counts": int(root.get("like_counts") or 0),
-                            "created_at": str(root.get("created_at") or ""),
-                            "text": str(root.get("text_raw") or root.get("text") or ""),
-                            "image_urls": _extract_comment_image_urls(root),
-                        }
-                    )
-
-                root_id = str(root.get("id") or root.get("rootid") or "")
+        def consume_roots(roots: list[dict[str, Any]]) -> None:
+            for root in roots:
+                root_id = str(root.get("idstr") or root.get("id") or root.get("rootid") or "").strip()
+                add_comment(root)
                 if not root_id:
                     continue
-                if root_id in seen_root_ids:
-                    continue
-                seen_root_ids.add(root_id)
-
-                replies = root.get("comments") or []
-                if not isinstance(replies, list):
-                    continue
+                replies = root.get("comments") or root.get("comment_list") or []
+                replies = replies if isinstance(replies, list) else []
+                total_replies = _to_non_negative_int(root.get("total_number") or root.get("total") or len(replies))
+                current = root_meta.setdefault(root_id, {"total_replies": 0})
+                current["total_replies"] = max(int(current.get("total_replies", 0) or 0), total_replies, len(replies))
                 for reply in replies:
-                    reply_id = str(reply.get("id") or "")
-                    if reply_id and reply_id not in seen_comment_ids:
-                        seen_comment_ids.add(reply_id)
-                        comment_candidates.append(
-                            {
-                                "user_name": str(((reply.get("user") or {}).get("screen_name")) or ""),
-                                "like_counts": int(reply.get("like_counts") or 0),
-                                "created_at": str(reply.get("created_at") or ""),
-                                "text": str(reply.get("text_raw") or reply.get("text") or ""),
-                                "image_urls": _extract_comment_image_urls(reply),
-                            }
-                        )
+                    if isinstance(reply, dict):
+                        add_comment(reply, root_id=str(reply.get("rootid") or root_id), is_reply=True)
 
-                    uid = str(((reply.get("user") or {}).get("id")) or "")
-                    if uid != author_id:
-                        continue
-                    thread_id = str(reply.get("rootid") or root_id)
-                    root_reply_counts[thread_id] = min(root_reply_counts.get(thread_id, 0) + 1, 3)
+        pagination_audit: list[dict] = []
 
-            max_id = str(payload.get("max_id") or "0")
-            if max_id == "0":
-                break
+        def collect_pages(object_id, flow, reply=False):
+            nonlocal expected_total_comments
+            cursor, seen, any_payload = "0", set(), False
+            # Zero means follow the real cursor; the guard only handles abnormal loops.
+            limit = max(1, page_limit) if page_limit else 300
+            stop, pages = "page_limit", 0
+            for pages in range(1, limit + 1):
+                self._check_cancelled()
+                payload, error = self._fetch_comment_page_for_flow(
+                    http=http, object_id=object_id, author_id=author_id, max_id=cursor,
+                    flow=flow, referer_url=referer_url or f"https://weibo.com/detail/{post_id}", is_reply=reply)
+                if payload is None:
+                    errors.append(f"{object_id}/{flow}: {error or 'request_failed'}")
+                    stop = "request_failed"
+                    break
+                any_payload = True
+                items = _extract_comment_roots(payload)
+                if reply:
+                    for row in items:
+                        add_comment(row, root_id=object_id, is_reply=True)
+                else:
+                    expected_total_comments = max(expected_total_comments, _to_non_negative_int(payload.get("total_number")))
+                    consume_roots(items)
+                nxt = _comment_next_max_id(payload)
+                if nxt in {"0", "-1"}:
+                    stop = "cursor_exhausted"
+                    break
+                if nxt == cursor or nxt in seen:
+                    stop = "cursor_loop"
+                    errors.append(f"{object_id}/{flow}: cursor_loop")
+                    break
+                seen.add(cursor)
+                cursor = nxt
+                # Empty pages with an advancing cursor are not the end.
+            if stop == "page_limit":
+                errors.append(f"{object_id}/{flow}: page_limit={limit}")
+            pagination_audit.append(dict(object_id=object_id, flow=flow, is_reply=reply, pages=pages, stop=stop))
+            if any_payload and not reply and (flow or "none") not in flows_used:
+                flows_used.append(flow or "none")
+            return any_payload
+
+        def collect_root_flow(flow):
+            return collect_pages(post_id, flow)
+
+        def missing_replies():
+            return {rid: int(meta["total_replies"]) - len(reply_ids_by_root.get(rid, set()))
+                    for rid, meta in root_meta.items()
+                    if int(meta["total_replies"]) > len(reply_ids_by_root.get(rid, set()))}
+
+        def collect_missing_replies():
+            for root_id in missing_replies():
+                collect_pages(root_id, "", reply=True)
+
+        # flow=1 is the chronological/full stream in current Weibo responses.
+        # Fill hidden replies first; only query the hot stream when the declared
+        # total is still not covered, then union everything by comment ID.
+        collect_root_flow("1")
+        collect_missing_replies()
+        if expected_total_comments <= 0 or len(comment_candidates) < expected_total_comments or missing_replies() or errors:
+            collect_root_flow("0")
+            collect_missing_replies()
+        if len(comment_candidates) < expected_total_comments or missing_replies():
+            collect_root_flow("")
+            collect_missing_replies()
+
+        rows = list(comment_candidates.values())
+        if expected_total_comments > 0 and not rows:
+            raise RuntimeError("；".join(errors) or "评论接口未返回可解析评论")
+
+        root_reply_counts: dict[str, int] = {}
+        captured_non_author_comments = 0
+        for candidate in rows:
+            if str(candidate.get("user_id") or "") != author_id:
+                captured_non_author_comments += 1
+            if not bool(candidate.get("is_reply")):
+                continue
+            if str(candidate.get("user_id") or "") != author_id:
+                continue
+            root_id = str(candidate.get("root_id") or "")
+            root_reply_counts[root_id] = min(root_reply_counts.get(root_id, 0) + 1, 3)
 
         top_comments = heapq.nlargest(
             3,
-            comment_candidates,
+            rows,
             key=lambda x: (int(x.get("like_counts", 0) or 0), str(x.get("created_at", ""))),
         )
 
+        unresolved_comments = max(0, int(expected_total_comments or 0) - len(rows))
+        captured_count = len(rows)
+        observed_non_author_ratio = captured_non_author_comments / captured_count if captured_count else 0.0
+        estimated_non_author_comments = captured_non_author_comments + int(round(unresolved_comments * observed_non_author_ratio))
         return {
+            "schema_version": COMMENT_CACHE_SCHEMA_VERSION,
+            "status": "partial" if unresolved_comments or missing_replies() or errors else "complete",
+            "fetched_at": datetime.now().isoformat(timespec="seconds"),
+            "errors": errors,
+            "pagination_audit": pagination_audit,
+            "missing_reply_roots": missing_replies(),
+            "declared_total": max(0, int(expected_total_comments or 0)),
+            "captured_count": len(rows),
+            "coverage": round(min(1.0, len(rows) / expected_total_comments), 4) if expected_total_comments > 0 else 1.0,
+            "flows_used": flows_used,
             "author_replies": sum(root_reply_counts.values()),
+            "author_comment_count": sum(1 for item in rows if str(item.get("user_id") or "") == author_id),
+            "non_author_comments_captured": captured_non_author_comments,
+            "non_author_comments": estimated_non_author_comments,
+            "unresolved_comment_count": max(unresolved_comments, sum(missing_replies().values())),
             "top_comments": top_comments,
-            "all_comments": comment_candidates,
+            "all_comments": rows,
         }
 
-    def hydrate_full_text_posts(self, posts: list[dict], max_workers: int | None = None) -> None:
+    def hydrate_full_text_posts(self, posts: list[dict], max_workers: int | None = None, *, force=False) -> None:
         all_rows = list(posts)
-        rows = [post for post in all_rows if _needs_full_text_hydration(post)]
+        for post in all_rows:
+            post["content"] = clean_post_text(str(post.get("content") or ""), str(post.get("raw_content") or ""))
+        rows = [post for post in all_rows if force or _needs_full_text_hydration(post)]
         total = len(rows)
         skipped = len(all_rows) - total
         if skipped > 0:
@@ -836,34 +1474,26 @@ class WeiboSuperTopicCrawler:
         if worker_count == 1:
             for idx, post in enumerate(rows, start=1):
                 post_id = str(post.get("post_id") or "")
-                self._log(f"正文校正 {idx}/{total}: {post_id or '-'}")
+                self._progress("hydrate", idx, total, f"正文校正 {idx}/{total}: {post_id or '-'}")
                 self._hydrate_one_post(post)
             return
 
         self._log(f"正文校正并行处理：{worker_count} 个线程。")
-        with ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="text-hydrate") as executor:
-            futures = {
-                executor.submit(self._hydrate_one_post_with_private_session, post): post
-                for post in rows
-            }
+        with self._post_request_workers(worker_count, "text-hydrate", self._hydrate_one_post) as submit:
+            futures = {submit(post): post for post in rows}
             for completed, future in enumerate(as_completed(futures), start=1):
                 post = futures[future]
                 try:
                     future.result()
+                except JobCancelled:
+                    raise
                 except Exception as err:
                     self._log(
                         f"正文校正失败 {completed}/{total}: {post.get('post_id', '-')}, "
                         f"{type(err).__name__}: {err}"
                     )
                 if completed == total or completed % 5 == 0:
-                    self._log(f"正文校正进度 {completed}/{total}")
-
-    def _hydrate_one_post_with_private_session(self, post: dict) -> None:
-        session = self._new_session()
-        try:
-            self._hydrate_one_post(post, session=session)
-        finally:
-            session.close()
+                    self._progress("hydrate", completed, total, f"正文校正进度 {completed}/{total}")
 
     def _hydrate_one_post(self, post: dict, session: requests.Session | None = None) -> None:
         content = str(post.get("content") or "")
@@ -875,123 +1505,118 @@ class WeiboSuperTopicCrawler:
         report_old = _strip_specific_topic_tags_preserve(_remove_expand_hint_preserve(content))
         cleaned_new = _strip_specific_topic_tags(_remove_expand_hint(_clean_text(full_text)))
         report_new = _strip_specific_topic_tags_preserve(_remove_expand_hint_preserve(full_text))
-        if _should_replace_content(cleaned_old, cleaned_new):
+        if _should_replace_content(cleaned_old, cleaned_new) or (post.get("full_text_status") == "complete" and cleaned_new):
             post["content"] = report_new or cleaned_new
         else:
             post["content"] = report_old or cleaned_old
+        if post.get("full_text_status") == "complete":
+            post["raw_content"] = full_text
         if extra_image_urls:
             merged = _dedup_keep_order(
                 _split_multi_urls(str(post.get("original_image_urls") or ""), sep="|") + extra_image_urls
             )
             post["original_image_urls"] = " | ".join(merged)
             post["image_count"] = len(merged)
+        sanitize_still_media(post)
 
     def _fetch_post_full_text(
-        self,
-        post: dict,
-        session: requests.Session | None = None,
+        self, post: dict, session: requests.Session | None = None, *, detail_data: dict | None = None,
     ) -> tuple[str, list[str]]:
         http = session or self.session
         post_id = str(post.get("post_id") or "")
         post_url = str(post.get("post_url") or "")
-        referer = post_url or (f"https://weibo.com/detail/{post_id}" if post_id else "https://weibo.com/")
-        full_text = ""
+        referer = post_url or f"https://weibo.com/detail/{post_id}"
+        full_text = str(post.get("raw_content") or post.get("content") or "")
         image_urls: list[str] = []
+        errors: list[str] = []
+        confirmed = False
+        long_flag = bool(post.get("is_long_text"))
+        source = "feed"
+
+        def plain(value):
+            return clean_post_text(str(value or ""), str(post.get("raw_content") or ""))
+
+        full_text = max((full_text, str(post.get("content") or "")), key=lambda value: len(plain(value)))
+
+        def consider(text, origin, authoritative=False):
+            nonlocal full_text, source, confirmed
+            text = str(text or "").strip()
+            old, new = plain(full_text), plain(text)
+            if text and (not old or len(new) >= len(_remove_expand_hint_preserve(old))):
+                full_text, source = text, origin
+                if authoritative:
+                    confirmed = True
+
+        def get_json(url, label):
+            try:
+                response = self._request_with_retries(http, url, params={"id": post_id},
+                    headers={"Referer": referer, "Origin": "https://weibo.com"},
+                    timeout=20, max_attempts=2, retry_label=label)
+                if response.status_code != 200:
+                    errors.append(f"{label}: HTTP {response.status_code}")
+                    return {}
+                data = response.json()
+                return data if isinstance(data, dict) else {}
+            except JobCancelled:
+                raise
+            except Exception as err:
+                errors.append(f"{label}: {type(err).__name__}")
+                return {}
+
+        def body(data):
+            raw = data.get("longTextContent_raw") or data.get("text_raw")
+            return str(raw) if raw else _html_to_text_preserve(str(data.get("longTextContent") or data.get("text") or ""))
 
         if post_id:
-            try:
-                resp = http.get(
-                    "https://weibo.com/ajax/statuses/show",
-                    params={"id": post_id},
-                    headers={"Referer": referer, "Origin": "https://weibo.com"},
-                    timeout=20,
-                )
-                if resp.status_code == 200:
-                    data = resp.json() if resp.content else {}
-                    if isinstance(data, dict):
-                        raw_text = data.get("text_raw") or data.get("longTextContent_raw") or ""
-                        if not raw_text:
-                            raw_text = _html_to_text_preserve(str(data.get("text") or data.get("longTextContent") or ""))
-                        full_text = _clean_text_preserve(str(raw_text or ""))
-                        image_urls = _extract_status_image_urls(data)
-            except Exception:
-                pass
+            detail = detail_data if detail_data is not None else get_json("https://weibo.com/ajax/statuses/show", "正文详情")
+            if str(detail.get("idstr") or detail.get("id") or detail.get("mid") or "") == post_id:
+                post.update(media_fields(detail))
+                long_flag = long_flag or bool(detail.get("isLongText"))
+                text = body(detail)
+                consider(text, "desktop_detail", not long_flag and not _looks_truncated_text(text))
+                image_urls.extend(post["attached_image_urls"])
+            if not confirmed or long_flag:
+                payload = get_json("https://weibo.com/ajax/statuses/longtext", "桌面长文")
+                data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+                consider(body(data), "desktop_longtext", True)
+                image_urls.extend(_extract_status_image_urls(data))
+            if not confirmed:
+                payload = get_json("https://m.weibo.cn/statuses/extend", "移动长文")
+                data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+                consider(body(data), "mobile_longtext", True)
+                image_urls.extend(_extract_status_image_urls(data))
 
-        if post_id and _looks_truncated_text(full_text):
-            try:
-                long_resp = http.get(
-                    "https://weibo.com/ajax/statuses/longtext",
-                    params={"id": post_id},
-                    headers={"Referer": referer, "Origin": "https://weibo.com"},
-                    timeout=20,
-                )
-                if long_resp.status_code == 200:
-                    payload = long_resp.json() if long_resp.content else {}
-                    if isinstance(payload, dict):
-                        data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
-                        raw_text = str((data or {}).get("longTextContent_raw") or "")
-                        if not raw_text:
-                            raw_text = _html_to_text_preserve(str((data or {}).get("longTextContent") or ""))
-                        raw_text = _clean_text_preserve(raw_text)
-                        if raw_text and _should_replace_content(full_text, raw_text):
-                            full_text = raw_text
-                        image_urls = _dedup_keep_order(image_urls + _extract_status_image_urls(data or {}))
-            except Exception:
-                pass
-
-        if post_id and _looks_truncated_text(full_text):
-            try:
-                mobile_resp = http.get(
-                    "https://m.weibo.cn/statuses/extend",
-                    params={"id": post_id},
-                    headers={"Referer": referer},
-                    timeout=20,
-                )
-                if mobile_resp.status_code == 200 and mobile_resp.content:
-                    payload = mobile_resp.json()
-                    data = payload.get("data") if isinstance(payload, dict) else {}
-                    mobile_text = _html_to_text_preserve(str((data or {}).get("longTextContent") or ""))
-                    mobile_text = _clean_text_preserve(mobile_text)
-                    if mobile_text and _should_replace_content(full_text, mobile_text):
-                        full_text = mobile_text
-            except Exception:
-                pass
-
-        if (not full_text or _looks_truncated_text(full_text)) and post_url:
+        if not confirmed and post_url:
+            self._check_cancelled()
             try:
                 page = http.get(post_url, headers={"Referer": "https://weibo.com/"}, timeout=20)
-                if page.status_code == 200 and page.text:
-                    try:
-                        html = extract_feed_html_from_page(page.text)
-                        parsed = parse_posts_from_html(html)
-                    except Exception:
-                        parsed = []
-                    if parsed:
-                        matched = next((x for x in parsed if str(x.get("post_id") or "") == post_id), parsed[0])
-                        full_text = _clean_text_preserve(str(matched.get("content") or full_text))
-                        image_urls = _dedup_keep_order(
-                            image_urls + _split_multi_urls(str(matched.get("original_image_urls") or ""), sep="|")
-                        )
-                    else:
-                        detail_text = _extract_full_text_from_detail_html(page.text)
-                        if detail_text:
-                            full_text = _clean_text_preserve(detail_text)
-                        elif not full_text:
-                            blob_text = _extract_text_raw_from_page_blob(page.text)
-                            if blob_text:
-                                full_text = _clean_text_preserve(blob_text)
-            except Exception:
-                pass
-
-        return _remove_expand_hint_preserve(full_text), image_urls
+                if page.status_code == 200:
+                    parsed = parse_posts_from_html(extract_feed_html_from_page(page.text))
+                    # Never replace the post with the first unrelated/reposted card.
+                    matched = next((x for x in parsed if str(x.get("post_id")) == post_id), None)
+                    if matched:
+                        consider(matched.get("raw_content") or matched.get("content"), "html_detail",
+                                 not matched.get("is_long_text"))
+                        image_urls.extend(_split_multi_urls(str(matched.get("original_image_urls") or ""), sep="|"))
+            except JobCancelled:
+                raise
+            except Exception as err:
+                errors.append(f"HTML详情: {type(err).__name__}")
+        post.update(full_text_status="complete" if confirmed else "partial", full_text_source=source,
+                    full_text_errors=errors)
+        return _remove_expand_hint_preserve(full_text), _dedup_keep_order(image_urls)
 
 
 def parse_super_topic_id(input_text: str) -> str | None:
     return _parse_super_topic_id(input_text)
 
 
-def build_report_title(topic_name: str | None = None, super_topic: str | None = None) -> str:
-    return _topic_build_report_title(topic_name, super_topic)
+def build_report_title(
+    topic_name: str | None = None,
+    super_topic: str | None = None,
+    report_mode: str = "weekly",
+) -> str:
+    return _topic_build_report_title(topic_name, super_topic, report_mode)
 
 
 def normalize_super_topic_name(value: str) -> str:
@@ -1116,26 +1741,14 @@ def _bounded_worker_count(requested: int | None, total: int) -> int:
     return max(1, min(desired, total, 12))
 
 
-def _calc_time_weight(publish_dt: datetime | None, now: datetime, strength: float = 0.06) -> float:
+def _calc_time_weight(
+    publish_dt: datetime | None,
+    now: datetime,
+    window_start: datetime | None = None,
+    strength: float = 0.06,
+) -> float:
     """轻量时间权重：strength 越大，时间偏置越强。"""
-    return _time_weight_from_age_ratio(_time_age_ratio(publish_dt, now), strength)
-
-
-def _time_age_ratio(publish_dt: datetime | None, now: datetime) -> float | None:
-    if publish_dt is None:
-        return None
-    age_hours = max(0.0, (now - publish_dt).total_seconds() / 3600.0)
-    return min(1.0, age_hours / (7.0 * 24.0))
-
-
-def _time_weight_from_age_ratio(age_ratio: float | None, strength: float = 0.06) -> float:
-    if age_ratio is None:
-        return 1.0
-    # 中心约 1.01；strength=0.06 时范围约 [1.04, 0.98]
-    # 为避免极端强度时旧帖权重过低，设置下限保护。
-    s = max(0.0, float(strength))
-    weight = 1.01 + s * (0.5 - age_ratio)
-    return max(0.75, weight)
+    return _time_weight_from_age_ratio(_time_age_ratio(publish_dt, now, window_start), strength)
 
 
 def _should_replace_content(old_text: str, new_text: str) -> bool:
@@ -1145,7 +1758,7 @@ def _should_replace_content(old_text: str, new_text: str) -> bool:
         return True
     if old_text == new_text:
         return False
-    if _looks_truncated_text(old_text):
+    if _looks_truncated_text(old_text) and len(new_text) >= len(_remove_expand_hint(old_text)):
         return True
     # 新内容明显更完整时替换
     if len(new_text) >= len(old_text) + 18:
@@ -1167,13 +1780,24 @@ def _looks_truncated_text(text: str) -> bool:
 
 
 def _needs_full_text_hydration(post: dict) -> bool:
+    if post.get("has_video") and post.get("image_media_version") != MEDIA_VERSION:
+        return True
     content = str(post.get("content") or "")
     cleaned = _clean_text(content)
-    if not cleaned:
+    if post.get("is_long_text") or len(cleaned) >= 140 or _looks_truncated_text(cleaned):
         return True
-    if _looks_truncated_text(cleaned):
+    if "展开全文" in content or "展开原文" in content:
         return True
-    return "展开全文" in content or "展开原文" in content
+    declared = int(post.get("text_length") or 0)
+    if cleaned and declared <= len(cleaned):
+        return False
+    # The feed includes topic tags in textLength. Only discount a difference
+    # fully explained by those tags, never a long, truncated or missing source.
+    raw = str(post.get("raw_content") or "")
+    original = _clean_text(raw)
+    if not original or len(original) >= 140 or declared > len(original) or _looks_truncated_text(original):
+        return True
+    return clean_topic_tags(raw) != cleaned
 
 
 def _remove_expand_hint(text: str) -> str:
@@ -1241,6 +1865,7 @@ def export_weekly_report_docx(
     leaderboards: dict | None = None,
     preselected: bool = False,
     max_bytes: int = DOCX_SIZE_LIMIT_BYTES,
+    report_mode: str = "weekly",
 ) -> list[Path]:
     return _export_weekly_report_docx(
         posts,
@@ -1249,6 +1874,7 @@ def export_weekly_report_docx(
         leaderboards=leaderboards,
         preselected=preselected,
         max_bytes=max_bytes,
+        report_mode=report_mode,
     )
 
 
@@ -1258,6 +1884,7 @@ def export_weekly_report_sum_docx(
     title: str = "微博超话周报",
     leaderboards: dict | None = None,
     preselected: bool = False,
+    report_mode: str = "weekly",
 ) -> Path:
     return _export_weekly_report_sum_docx(
         posts,
@@ -1265,6 +1892,7 @@ def export_weekly_report_sum_docx(
         title=title,
         leaderboards=leaderboards,
         preselected=preselected,
+        report_mode=report_mode,
     )
 
 
@@ -1274,6 +1902,7 @@ def export_weekly_report_md(
     title: str = "微博超话周报",
     leaderboards: dict | None = None,
     preselected: bool = False,
+    report_mode: str = "weekly",
 ) -> None:
     _export_weekly_report_md(
         posts,
@@ -1281,145 +1910,8 @@ def export_weekly_report_md(
         title=title,
         leaderboards=leaderboards,
         preselected=preselected,
+        report_mode=report_mode,
     )
-
-
-def download_post_images(
-    posts: Iterable[dict],
-    image_dir: Path,
-    cookie: str,
-    user_agent: str | None = None,
-    progress_callback: Callable[[str], None] | None = None,
-    max_workers: int | None = None,
-    cancel_checker: Callable[[], None] | None = None,
-) -> None:
-    image_dir.mkdir(parents=True, exist_ok=True)
-    ua = user_agent or (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/124.0.0.0 Safari/537.36"
-    )
-    headers = {
-        "User-Agent": ua,
-        "Cookie": cookie.strip(),
-        "Referer": "https://weibo.com/",
-    }
-
-    def _new_session() -> requests.Session:
-        session = requests.Session()
-        session.headers.update(headers)
-        return session
-
-    def _download_url_list(
-        session: requests.Session,
-        urls: list[str],
-        target_dir: Path,
-        stem: str,
-        prefix: str,
-    ) -> list[str]:
-        target_dir.mkdir(parents=True, exist_ok=True)
-        local_paths: list[str] = []
-        uniq_urls = _dedup_image_urls(urls)
-        for i, url in enumerate(uniq_urls, start=1):
-            if cancel_checker:
-                cancel_checker()
-            ext = _guess_image_ext(url)
-            digest = hashlib.md5(url.encode("utf-8")).hexdigest()[:10]
-            filename = f"{stem}_{prefix}_{i}_{digest}{ext}"
-            path = target_dir / filename
-
-            if not path.exists():
-                try:
-                    resp = session.get(url, timeout=20)
-                    if resp.status_code == 200 and resp.content:
-                        path.write_bytes(resp.content)
-                except Exception:
-                    continue
-            if path.exists():
-                local_paths.append(str(path.resolve()))
-        return local_paths
-
-    def _download_one_post(idx: int, post: dict, total: int) -> None:
-        if cancel_checker:
-            cancel_checker()
-        session = _new_session()
-        try:
-            post_id = str(post.get("post_id") or "")
-            stem = post_id or f"post_{idx}"
-            user_name = _safe_filename_part(str(post.get("user_name") or "未知作者"))
-            post_dir_name = f"{idx:02d}_{user_name}"
-            if post_id:
-                post_dir_name += f"_{post_id}"
-            post_dir = image_dir / post_dir_name
-            post_urls = _split_multi_urls(str(post.get("original_image_urls") or ""), sep="|")
-
-            if progress_callback:
-                progress_callback(f"下载图片进度 {idx}/{total}: {post_id or '-'}")
-            if cancel_checker:
-                cancel_checker()
-
-            post_local_paths = _download_url_list(session, post_urls, post_dir, stem=stem, prefix="post")
-            post["downloaded_image_count"] = len(post_local_paths)
-            post["image_local_paths"] = " | ".join(post_local_paths)
-
-            top_comments = list(post.get("top_comments_data") or [])
-            all_comment_local_paths: list[str] = []
-            for c_idx, comment in enumerate(top_comments, start=1):
-                raw_urls = comment.get("image_urls") or []
-                if isinstance(raw_urls, str):
-                    comment_urls = _split_multi_urls(raw_urls, sep="|")
-                else:
-                    comment_urls = _dedup_keep_order(
-                        [_to_original_pic_url(str(u)) for u in list(raw_urls) if str(u).strip()]
-                    )
-
-                comment_urls = _dedup_image_urls(comment_urls)
-                comment_local_paths = _download_url_list(
-                    session,
-                    comment_urls,
-                    post_dir,
-                    stem=stem,
-                    prefix=f"comment{c_idx}",
-                )
-                comment["image_urls"] = " | ".join(comment_urls)
-                comment["image_local_paths"] = " | ".join(comment_local_paths)
-                all_comment_local_paths.extend(comment_local_paths)
-
-            post["top_comments_data"] = top_comments
-            post["downloaded_comment_image_count"] = len(all_comment_local_paths)
-            post["comment_image_local_paths"] = " | ".join(all_comment_local_paths)
-            post["image_local_paths_all"] = " | ".join(post_local_paths + all_comment_local_paths)
-            if cancel_checker:
-                cancel_checker()
-        finally:
-            session.close()
-
-    rows = list(posts)
-    if not rows:
-        return
-
-    worker_count = max(1, min(int(max_workers or 6), len(rows)))
-    if worker_count == 1:
-        for idx, post in enumerate(rows, start=1):
-            if cancel_checker:
-                cancel_checker()
-            _download_one_post(idx, post, len(rows))
-        return
-
-    with ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="image-download") as executor:
-        futures = {
-            executor.submit(_download_one_post, idx, post, len(rows)): idx
-            for idx, post in enumerate(rows, start=1)
-        }
-        for future in as_completed(futures):
-            if cancel_checker:
-                cancel_checker()
-            idx = futures[future]
-            try:
-                future.result()
-            except Exception as err:
-                if progress_callback:
-                    progress_callback(f"下载图片失败 {idx}/{len(rows)}: {type(err).__name__}: {err}")
 
 
 def build_summary(posts: Iterable[dict]) -> dict:
@@ -1437,6 +1929,7 @@ def write_summary_txt(
     active_period: dict | None = None,
     all_posts_summary: dict | None = None,
     carryover_hours: int = 0,
+    report_mode: str = "weekly",
 ) -> None:
     _export_write_summary_txt(
         summary,
@@ -1446,6 +1939,7 @@ def write_summary_txt(
         all_posts_summary=all_posts_summary,
         carryover_hours=carryover_hours,
         format_leaderboard_line=_format_leaderboard_line,
+        report_mode=report_mode,
     )
 
 
@@ -1458,15 +1952,6 @@ def _calc_date_distribution_fit(
 
 def normalize_date(text: str) -> str | None:
     return _normalize_date(text)
-
-
-def _date_key_from_publish_time(text: str, parsed_dt: datetime | None = None) -> str:
-    if parsed_dt is not None:
-        return parsed_dt.strftime("%Y-%m-%d")
-    m = re.search(r"(\d{4}-\d{1,2}-\d{1,2})", str(text or "").strip())
-    if m:
-        return m.group(1)
-    return "未知日期"
 
 
 def _extract_original_image_urls(item: Tag) -> list[str]:
@@ -1521,6 +2006,75 @@ def _format_comment_for_cell(comment: dict) -> str:
     if created:
         return f"{user}（赞{likes}，{created}）：{content}"
     return f"{user}（赞{likes}）：{content}"
+
+
+def _extract_comment_roots(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    data = payload.get("data") if isinstance(payload, dict) else None
+    if isinstance(data, list):
+        return [item for item in data if isinstance(item, dict)]
+    if isinstance(data, dict):
+        for key in ("data", "comments", "comment_list", "list"):
+            value = data.get(key)
+            if isinstance(value, list):
+                return [item for item in value if isinstance(item, dict)]
+    return []
+
+
+def _comment_next_max_id(payload: dict[str, Any]) -> str:
+    if not isinstance(payload, dict):
+        return "0"
+    value = payload.get("max_id_str") or payload.get("max_id")
+    data = payload.get("data")
+    if value in (None, "") and isinstance(data, dict):
+        value = data.get("max_id_str") or data.get("max_id")
+    text = str(value or "0").strip()
+    return text if text not in {"", "None", "null"} else "0"
+
+
+def _comment_fallback_identity(comment: dict[str, Any], root_id: str = "") -> str:
+    user_id = str(comment.get("user_id") or comment.get("user_name") or "").strip()
+    created_at = str(comment.get("created_at") or "").strip()
+    text = re.sub(r"\s+", " ", str(comment.get("text") or "")).strip()
+    if not (user_id or created_at or text):
+        return ""
+    return f"fallback:{root_id}|{user_id}|{created_at}|{text[:160]}"
+
+
+def _to_non_negative_int(value: Any) -> int:
+    try:
+        return max(0, int(value or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _comment_candidate_from_api(comment: dict[str, Any]) -> dict[str, Any]:
+    user = comment.get("user") if isinstance(comment.get("user"), dict) else {}
+    return {
+        "user_name": normalize_weibo_text(str(user.get("screen_name") or "")),
+        "user_id": str(user.get("idstr") or user.get("id") or ""),
+        "like_counts": _comment_like_count(comment),
+        "created_at": str(comment.get("created_at") or ""),
+        "text": _clean_api_comment_text(comment),
+        "image_urls": _extract_comment_image_urls(comment),
+    }
+
+
+def _comment_like_count(comment: dict[str, Any]) -> int:
+    for key in ("like_counts", "like_count", "attitudes_count"):
+        if key not in comment or comment[key] is None:
+            continue
+        try:
+            return max(0, int(comment.get(key) or 0))
+        except (TypeError, ValueError):
+            continue
+    return 0
+
+
+def _clean_api_comment_text(comment: dict[str, Any]) -> str:
+    raw = str(comment.get("text_raw") or comment.get("text") or "")
+    if "<" in raw and ">" in raw:
+        raw = strip_html_text(raw, preserve_newlines=True)
+    return clean_topic_tags(raw, preserve_newlines=True, post_body=False)
 
 
 def _normalize_comment_time(text: str) -> str:
@@ -1640,13 +2194,6 @@ def _strip_specific_topic_tags(text: str) -> str:
 
 def _strip_specific_topic_tags_preserve(text: str) -> str:
     return clean_topic_tags(text, preserve_newlines=True)
-
-
-def _safe_filename_part(text: str, max_len: int = 24) -> str:
-    raw = _clean_text(text) or "item"
-    raw = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", raw)
-    raw = re.sub(r"\s+", "_", raw).strip("._ ")
-    return (raw or "item")[:max_len]
 
 
 def _clean_report_text(text: str) -> str:

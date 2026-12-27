@@ -1,12 +1,22 @@
 from __future__ import annotations
 
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
 from openpyxl.drawing.image import Image as XLImage
+from PIL import Image, ImageOps
 
 
-def add_images_to_sheet(sheet, post: dict[str, Any], row_index: int, first_image_col: int, image_count: int) -> None:
+# openpyxl writes other formats as PNG data but retains the original extension
+# when registering the workbook's media types. MPO can arrive as a .jpg file.
+_NATIVE_FORMATS = {"jpeg", "png", "gif"}
+
+
+def add_images_to_sheet(
+    sheet, post: dict[str, Any], row_index: int, first_image_col: int, image_count: int,
+    *, warnings: list[str] | None = None,
+) -> None:
     image_paths = get_embed_image_paths(post)
     if not image_paths:
         return
@@ -15,20 +25,38 @@ def add_images_to_sheet(sheet, post: dict[str, Any], row_index: int, first_image
         cell_ref = f"{sheet.cell(row=row_index, column=first_image_col + idx).coordinate}"
         image = prepare_excel_image(image_path)
         if image is None:
+            if warnings is not None:
+                warnings.append(f"Excel {cell_ref} 图片无法读取，已跳过 {Path(image_path).name}")
             continue
         sheet.add_image(image, cell_ref)
 
 
-def prepare_excel_image(path: str | Path):
+def _first_frame_png(path: str | Path) -> XLImage:
+    """Keep the full-resolution primary picture. Never rewrite the source file."""
+    stream = BytesIO()
+    with Image.open(path) as source:
+        source.seek(0)
+        frame = ImageOps.exif_transpose(source)
+        if frame.mode not in {"1", "L", "LA", "P", "RGB", "RGBA", "I;16"}:
+            frame = frame.convert("RGBA" if "A" in frame.getbands() else "RGB")
+        frame.save(stream, format="PNG", compress_level=2)
+    stream.seek(0)
+    # The workbook consumes this stream later, during save().
+    return XLImage(stream)
+
+
+def prepare_excel_image(path: str | Path) -> XLImage | None:
     try:
         image = XLImage(str(path))
+        if image.format not in _NATIVE_FORMATS:
+            image = _first_frame_png(path)
     except Exception:
         return None
     max_w, max_h = 180, 120
     if image.width and image.height:
         scale = min(max_w / image.width, max_h / image.height, 1.0)
-        image.width = int(image.width * scale)
-        image.height = int(image.height * scale)
+        image.width = max(1, int(image.width * scale))
+        image.height = max(1, int(image.height * scale))
     return image
 
 

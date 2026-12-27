@@ -149,6 +149,7 @@
 
 @media (max-width: 980px) {
 .topbar {
+    position: relative;
     align-items: flex-start;
     grid-template-columns: 1fr;
     padding: 16px;
@@ -163,12 +164,24 @@
   .layout.has-preview,
   .layout.has-candidate,
   .layout.has-image-preview {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
     row-gap: 16px;
     padding: 16px;
   }
 
-.layout.has-preview .preview-panel,
+  .side-panel {
+    position: static;
+    max-height: none;
+    transform: translateY(18px);
+    grid-column: 1;
+    grid-row: auto;
+  }
+
+  .side-panel[aria-hidden="true"] {
+    display: none;
+  }
+
+  .layout.has-preview .preview-panel,
   .layout.has-candidate .candidate-panel,
   .layout.has-image-preview .image-preview-panel {
     transform: translateY(0);
@@ -194,7 +207,6 @@
 
 .button-row button,
   .candidate-actions button,
-  .topbar-actions button,
   .button-row.end button,
   .cookie-quick-actions button,
   .cookie-action-buttons button,

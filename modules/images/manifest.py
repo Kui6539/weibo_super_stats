@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from typing import Any
+
+from core.cache import CacheStore
 
 
 def build_images_manifest(results: list[dict[str, Any]]) -> dict[str, Any]:
@@ -12,16 +13,8 @@ def build_images_manifest(results: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def write_images_manifest(run_dir: Path, manifest: dict[str, Any]) -> Path:
-    path = run_dir / "cache" / "images_manifest.json"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_suffix(path.suffix + ".tmp")
-    tmp_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp_path.replace(path)
-    return path
+    return CacheStore(run_dir).write_stage("images_manifest", manifest)
 
 
 def read_images_manifest(run_dir: Path) -> dict[str, Any] | None:
-    path = run_dir / "cache" / "images_manifest.json"
-    if not path.exists():
-        return None
-    return json.loads(path.read_text(encoding="utf-8"))
+    return CacheStore(run_dir).read_stage("images_manifest")

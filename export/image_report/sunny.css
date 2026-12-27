@@ -1,0 +1,321 @@
+/* 奶油咖啡 — styles scale with the report width, not the preview viewport. */
+:root {
+  --paper: #fcf3d7;
+  --cream: #fffdf8;
+  --coffee: #503525;
+  --ink: #412e24;
+  --caramel: #88552c;
+  --muted: #81664d;
+  --line: #e9dbc1;
+  --serif: Georgia, "Source Han Serif SC", "Source Han Serif CN", "STZhongsong", serif;
+}
+* { box-sizing: border-box; }
+html, body {
+  margin: 0;
+  color: var(--ink);
+  background: #eae6da;
+  font-family: "WeiboImageReport", "Noto Sans SC", "Source Han Sans SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif;
+  font-variant-numeric: tabular-nums;
+}
+.preview-stage {
+  display: grid;
+  justify-content: safe center;
+  gap: 28px;
+  padding-block: 28px;
+}
+.report-page {
+  container-type: inline-size;
+  position: relative;
+  isolation: isolate;
+  background: var(--paper);
+  overflow-wrap: anywhere;
+}
+
+/* Cropped circles and arcs sit behind the page. The middle stays clear. */
+.page-ornaments {
+  position: absolute;
+  inset: 0;
+  overflow: clip;
+  z-index: -1;
+  pointer-events: none;
+}
+.decor {
+  position: absolute;
+  border-radius: 50%;
+}
+.decor::before, .decor::after {
+  content: "";
+  position: absolute;
+  border-radius: 50%;
+}
+.decor-dot-a {
+  width: 24cqw;
+  height: 24cqw;
+  top: -11cqw;
+  left: -10cqw;
+  background: #f3dfa4;
+}
+.decor-dot-a::before {
+  inset: -2.2cqw;
+  border: .13cqw solid #cba565;
+}
+.decor-dot-a::after {
+  width: 1.45cqw;
+  height: 1.45cqw;
+  right: .18cqw;
+  bottom: 2.52cqw;
+  background: #a16b43;
+}
+.decor-ring {
+  width: 22cqw;
+  height: 22cqw;
+  right: -9cqw;
+  top: -8cqw;
+  border: .22cqw solid #c7a167;
+}
+.decor-ring::before {
+  inset: 1.5cqw;
+  border: .14cqw solid #c7a167;
+}
+.decor-ring::after {
+  width: 5.6cqw;
+  height: 5.6cqw;
+  left: -.7cqw;
+  bottom: -.45cqw;
+  background: #e9be72;
+}
+.decor-spark {
+  right: 15cqw;
+  top: 4.6cqw;
+  font-size: 2.8cqw;
+  line-height: 1;
+  color: #996640;
+}
+.decor-grid { display: none; }
+.decor-dot-b, .decor-diamond {
+  width: 18cqw;
+  height: 18cqw;
+  right: -8cqw;
+  bottom: -9cqw;
+  background: #f4e1af;
+}
+.decor-diamond {
+  left: -10cqw;
+  bottom: -11cqw;
+  background: transparent;
+  border: .17cqw solid #d3b27d;
+}
+.decor-dot-b::before, .decor-diamond::before {
+  inset: -1.65cqw;
+  border: .14cqw solid #d3b27d;
+}
+.header-eyebrow, .header-rule { display: none; }
+.page-header {
+  padding: 4.35cqw 15.2cqw 3.4cqw;
+  text-align: center;
+}
+h1 {
+  margin: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 1.55cqw;
+  font: 800 5.15cqw/1.4 var(--serif);
+  letter-spacing: .09cqw;
+  color: var(--coffee);
+  text-wrap: balance;
+  text-autospace: normal;
+  word-break: keep-all;
+}
+.issue {
+  margin-top: .2cqw;
+  padding: .72cqw 1.65cqw .8cqw;
+  background: var(--coffee);
+  color: var(--cream);
+  border-radius: 3cqw;
+  font: 650 2.18cqw/1.34 "Noto Sans SC", "Microsoft YaHei", sans-serif;
+  letter-spacing: .09cqw;
+}
+.monthly-page h1 { font-size: 4.85cqw; }
+.birthday-page h1 { font-size: 4.2cqw; line-height: 1.55; }
+.date-range {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 1.55cqw;
+  margin: 1.05cqw 0 0;
+  font: 500 2.17cqw/1.5 "Segoe UI", "Noto Sans SC", sans-serif;
+  letter-spacing: .12cqw;
+  color: #795334;
+  word-break: keep-all;
+}
+.date-range:empty { display: none; }
+.date-range::before, .date-range::after {
+  content: "";
+  width: 7.4cqw;
+  height: .13cqw;
+  background: #c4a475;
+}
+.birthday-page .date-range { font-size: 2cqw; letter-spacing: .03cqw; }
+
+/* The post and its comments stay together, with a single outer outline. */
+.post-stack {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 3.15cqw;
+  padding: 0 3.7cqw;
+}
+.post-block, .empty-card {
+  background: var(--cream);
+  border: 1px solid #e6d5ae;
+  border-radius: 2.35cqw;
+  overflow: hidden;
+}
+.empty-card { padding: 5cqw; text-align: center; }
+.main-card { padding: 2.95cqw 3.1cqw 2.6cqw; }
+.post-head-main {
+  display: flex;
+  align-items: center;
+  gap: 1.4cqw;
+}
+.rank {
+  flex: none;
+  padding: .58cqw 1.12cqw;
+  color: var(--coffee);
+  background: #f3dea3;
+  border-radius: 3cqw;
+  font: 700 2.05cqw/1.25 "Segoe UI", Arial, sans-serif;
+}
+.post-head strong {
+  font-weight: 750;
+  color: var(--coffee);
+  font-size: 3cqw;
+  line-height: 1.48;
+}
+.post-head small {
+  flex: none;
+  margin-left: auto;
+  color: var(--muted);
+  font-size: 1.95cqw;
+}
+.post-content, .comment-text { white-space: pre-wrap; }
+.post-content {
+  margin-top: 1.45cqw;
+  font-size: 2.88cqw;
+  line-height: 1.56;
+}
+.weibo-emoticon {
+  display: inline-block;
+  width: 1.22em;
+  height: 1.22em;
+  object-fit: contain;
+  vertical-align: -.21em;
+}
+.image-flow, .comment-images {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1.45cqw;
+  justify-items: center;
+  margin-top: 2.05cqw;
+}
+.image-flow:empty, .comment-images:empty { display: none; }
+.post-image, .comment-image {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+.image-placeholder {
+  padding: 4cqw;
+  border: 1px dashed var(--caramel);
+  text-align: center;
+  color: var(--muted);
+  font-size: 2.3cqw;
+}
+.stats-row {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  align-items: center;
+  margin-top: 2.55cqw;
+  font-size: 1.96cqw;
+  color: var(--muted);
+  text-align: center;
+  line-height: 1.4;
+}
+.post-block--text .stats-row { border-top: 1px solid var(--line); padding-top: 2cqw; }
+.stats-row span + span { border-left: .14cqw solid var(--line); }
+.stats-row b {
+  display: block;
+  font-size: 2.7cqw;
+  line-height: 1.25;
+  font-weight: 700;
+  color: var(--coffee);
+  margin-bottom: .22cqw;
+}
+.stats-row span:last-child b { color: #99592b; }
+
+/* A warm inset for the entire conversation, a separate surface for each voice. */
+.comment-card {
+  background: #f8edcc;
+  padding: 1.8cqw 2.1cqw 2.1cqw;
+  border-top: 1px solid #eadcba;
+}
+.comment-title {
+  display: flex;
+  align-items: center;
+  gap: 1.05cqw;
+  margin: 0 .8cqw 1.45cqw;
+  color: var(--coffee);
+  font-weight: 750;
+  font-size: 2.43cqw;
+  line-height: 1.4;
+  letter-spacing: .08cqw;
+}
+.comment-title::before {
+  content: "“";
+  height: 2.45cqw;
+  font: 700 5.45cqw/1 Georgia, serif;
+  color: #99683a;
+}
+.comment-title::after {
+  content: "";
+  flex: 1;
+  height: .12cqw;
+  margin-left: .7cqw;
+  background: #dfcca3;
+}
+.comment-list { display: grid; gap: 1.03cqw; }
+.comment-item {
+  background: #fffdf6;
+  border-radius: 1.35cqw;
+  padding: 1.38cqw 2cqw 1.5cqw;
+}
+.comment-meta {
+  font-size: 2.23cqw;
+  line-height: 1.43;
+  color: var(--caramel);
+  margin-bottom: .28cqw;
+}
+.comment-meta:empty { display: none; }
+.comment-meta strong { font-weight: 700; }
+.comment-text { font-size: 2.48cqw; line-height: 1.52; }
+.comment-item.is-warma {
+  outline: .17cqw solid #d2aa61;
+  outline-offset: -.17cqw;
+}
+.is-warma .comment-meta::after {
+  content: "✦";
+  margin-left: .65cqw;
+  color: #ab7b36;
+}
+.comment-images { margin-top: 1.1cqw; }
+.comment-image { max-width: 80cqw; }
+.page-footer {
+  text-align: center;
+  padding: 2.3cqw 0 2.65cqw;
+  font: 700 2.2cqw/1.4 "Segoe UI", Arial, sans-serif;
+  color: var(--coffee);
+  letter-spacing: .14cqw;
+}
+.page-number em { color: var(--muted); font-style: normal; font-weight: 400; }
+@media print { .preview-stage { padding: 0; gap: 0; } }

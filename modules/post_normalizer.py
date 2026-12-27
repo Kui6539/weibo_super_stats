@@ -42,6 +42,55 @@ def normalize_post_dict(post: dict[str, Any]) -> dict[str, Any]:
     return normalized
 
 
+def post_identity_keys(post: dict[str, Any]) -> set[str]:
+    """Return stable keys used to identify the same Weibo post across APIs."""
+    if not isinstance(post, dict):
+        return set()
+    keys: set[str] = set()
+    for field in ("post_id", "mid", "idstr", "id"):
+        _add_identity_key(keys, "id", post.get(field))
+    for field in ("mblogid", "mblog_id"):
+        _add_identity_key(keys, "mblogid", post.get(field))
+
+    post_url = str(post.get("post_url") or "").strip()
+    if post_url:
+        url_key = re.sub(r"[?#].*$", "", post_url).rstrip("/")
+        _add_identity_key(keys, "url", url_key)
+        match = re.search(r"weibo\.com/(?:u/)?(\d+)/([^/?#]+)", post_url, flags=re.I)
+        if match:
+            token = match.group(2)
+            if token.isdigit():
+                _add_identity_key(keys, "id", token)
+            else:
+                _add_identity_key(keys, "mblogid", token)
+        detail_match = re.search(r"weibo\.com/detail/(\d+)", post_url, flags=re.I)
+        if detail_match:
+            _add_identity_key(keys, "id", detail_match.group(1))
+
+    if not keys:
+        fingerprint = _content_fingerprint(post)
+        if fingerprint:
+            keys.add(f"fingerprint:{fingerprint}")
+    return keys
+
+
+def post_identity(post: dict[str, Any]) -> str:
+    keys = post_identity_keys(post)
+    return sorted(keys)[0] if keys else ""
+
+
+def deduplicate_posts(posts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    result: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for post in posts:
+        keys = post_identity_keys(post)
+        if keys and keys.intersection(seen):
+            continue
+        seen.update(keys)
+        result.append(post)
+    return result
+
+
 def serialize_post_for_frontend(post: dict[str, Any], index: int = 0) -> dict[str, Any]:
     normalized = normalize_post_dict(post)
     content = str(normalized.get("content") or "")
@@ -77,6 +126,27 @@ def _split_multi(value: Any) -> list[str]:
 def _compact(value: str, max_chars: int) -> str:
     text = re.sub(r"\s+", " ", str(value or "")).strip()
     return text[:max_chars] + "..." if len(text) > max_chars else text
+
+
+def _add_identity_key(keys: set[str], prefix: str, value: Any) -> None:
+    text = str(value or "").strip()
+    if not text:
+        return
+    text = re.sub(r"\s+", "", text).strip("/")
+    if text:
+        # Weibo base62 IDs (and the URL paths containing them) are case-sensitive.
+        keys.add(f"{prefix}:{text}")
+
+
+def _content_fingerprint(post: dict[str, Any]) -> str:
+    author = re.sub(r"\s+", "", str(post.get("user_name") or "")).lower()
+    publish = re.sub(r"\s+", " ", str(post.get("publish_time") or "")).strip().lower()
+    content = re.sub(r"\s+", " ", str(post.get("content") or "")).strip().lower()
+    if not (author and publish and content):
+        return ""
+    if len(content) < 16:
+        return ""
+    return f"{author}|{publish}|{content[:160]}"
 
 
 def _to_int(value: Any) -> int:

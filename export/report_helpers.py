@@ -7,6 +7,8 @@ from pathlib import Path
 from typing import Any
 
 from modules.crawler_filters import should_exclude_post
+from modules.post_normalizer import deduplicate_posts
+from modules.stats_exclusions import is_excluded_stats_user
 from modules.text_cleaning import clean_topic_tags, collapse_blank_lines, normalize_weibo_text, remove_weibo_private_chars
 from modules.time_utils import parse_weibo_time
 
@@ -42,8 +44,36 @@ def to_rel_path(base_dir: Path, target: Path) -> str:
 
 
 def select_weekly_posts(posts: Iterable[dict[str, Any]], limit: int = 15) -> list[dict[str, Any]]:
-    rows = list(posts)
-    selected = [row for row in rows if not should_exclude_post(row)[0]]
+    rows = deduplicate_posts(list(posts))
+    selected = [row for row in rows if not should_exclude_post(row)[0] and not is_excluded_stats_user(row.get("user_name"))]
+    return selected[: max(1, limit)]
+
+
+def build_candidate_audit(posts: list[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
+    """Explain discovery-vs-selection differences using the same filter policy."""
+    rows = deduplicate_posts(posts)
+    retained = {id(p) for p in rows}
+    selected = {id(p) for p in select_weekly_posts(rows, limit)}
+    audit = []
+    for post in posts:
+        eligible = False
+        if id(post) not in retained:
+            reason = "重复帖子"
+        elif is_excluded_stats_user(post.get("user_name")):
+            reason = "统计排除账号"
+        else:
+            reason = should_exclude_post(post)[1]
+            if not reason:
+                eligible = True
+                reason = "进入候选" if id(post) in selected else f"合格，但未进入前 {limit} 个候选"
+        audit.append({**{k: post.get(k) for k in ("post_id", "user_name", "post_url", "likes", "comments", "score")},
+                      "candidate": id(post) in selected, "eligible": eligible, "reason": reason})
+    return audit
+
+
+def select_ranked_posts_for_stats(posts: Iterable[dict[str, Any]], limit: int = 15) -> list[dict[str, Any]]:
+    rows = deduplicate_posts(list(posts))
+    selected = [row for row in rows if not is_excluded_stats_user(row.get("user_name"))]
     return selected[: max(1, limit)]
 
 
@@ -90,16 +120,16 @@ def format_hot_comment_text(comment: dict[str, Any]) -> str:
     return ""
 
 
-def clean_report_text(text: str) -> str:
-    raw = clean_topic_tags(collapse_blank_lines(text), preserve_newlines=True)
+def clean_report_text(text: str, *, post_body: bool = True) -> str:
+    raw = clean_topic_tags(text, preserve_newlines=True, post_body=post_body)
     raw = replace_weibo_emoticons(raw)
     raw = replace_unicode_emoji(raw)
     raw = remove_weibo_private_chars(raw)
     return collapse_blank_lines(raw)
 
 
-def clean_image_report_text(text: str) -> str:
-    raw = clean_topic_tags(collapse_blank_lines(text), preserve_newlines=True)
+def clean_image_report_text(text: str, *, post_body: bool = True) -> str:
+    raw = clean_topic_tags(text, preserve_newlines=True, post_body=post_body)
     raw = remove_weibo_private_chars(raw)
     return collapse_blank_lines(raw)
 

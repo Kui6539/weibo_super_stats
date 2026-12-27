@@ -6,11 +6,15 @@ import threading
 import unittest
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
 from urllib.error import HTTPError
+from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 import core.config as config_module
 import core.history as history_module
+from core.crawl_types import CrawlConfig
+from core.job import CrawlJob
 from server.handlers import AppRequestHandler
 from tests.helpers import assert_json_ok
 
@@ -101,6 +105,52 @@ class ApiContractTests(unittest.TestCase):
         duplicate_check = next(item for item in response["data"]["checks"] if item["id"] == "duplicate_issue")
         self.assertEqual(duplicate_check["status"], "error")
         self.assertIn("原神超话周报 第6期", duplicate_check["message"])
+
+        for mode in ("monthly", "activity", "birthday"):
+            other = self.post_json("/api/preflight", {**payload, "report_mode": mode})
+            ids = {item["id"] for item in other["data"]["checks"]}
+            self.assertTrue({"issue", "duplicate_issue"}.isdisjoint(ids), mode)
+
+    def test_image_only_preview_accepts_listed_pages_of_current_or_reexported_report(self) -> None:
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as tmp:
+            folder = Path(tmp)
+            page = folder / "page_01.jpg"
+            page.write_bytes(b"image-content")
+            (folder / "other.jpg").write_bytes(b"private")
+            (folder / "selection.json").write_text("{}", encoding="utf-8")
+
+            def url(name):
+                return "/api/report-asset?" + urlencode({"run_dir": tmp, "path": name})
+
+            with patch("server.handlers.get_current_job") as current:
+                current.return_value.snapshot.return_value = {
+                    "result": {"run_dir": tmp, "image_report_pages": [str(page)]}
+                }
+                with urlopen(self.base_url + url(page.name), timeout=5) as response:
+                    self.assertEqual(response.read(), b"image-content")
+                current.return_value = None
+                self.assertFalse(self.get_json(url(page.name))["ok"])
+                manifest = {"tool": "weibo_super_stats", "files": {"image_report_pages": [page.name]}}
+                (folder / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+                with urlopen(self.base_url + url(page.name), timeout=5) as response:
+                    self.assertEqual(response.read(), b"image-content")
+                for name in ("other.jpg", "selection.json", "../outside.jpg"):
+                    self.assertFalse(self.get_json(url(name))["ok"])
+                (folder / "manifest.json").write_text("{", encoding="utf-8")
+                self.assertFalse(self.get_json(url(page.name))["ok"])
+
+    def test_status_only_skips_exact_revision_of_same_job(self) -> None:
+        cfg = CrawlConfig("100808abc", "")
+        job = CrawlJob(cfg, Path(self._temp_config_dir.name))
+        with patch("server.handlers.get_current_job", return_value=job) as current:
+            initial = self.get_json("/api/status")["job"]
+            url = "/api/status?" + urlencode({"since": initial["revision"]})
+            self.assertEqual(self.get_json(url)["job"], {"unchanged": True})
+            self.assertEqual(self.get_json("/api/status")["job"], initial)
+            job.update_progress(current=4, total=20, stage="crawl")
+            self.assertEqual(self.get_json(url)["data"]["job"]["progress"]["current"], 4)
+            current.return_value = CrawlJob(cfg, job.output_dir)
+            self.assertNotEqual(self.get_json(url)["job"]["id"], job.id)
 
     def test_cache_status_and_reexport_error_contracts(self) -> None:
         cache_missing = self.post_json("/api/cache-status", {"run_dir": "output/not_exists_for_api_contract"})

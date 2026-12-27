@@ -133,6 +133,11 @@ window.WeiboPreflight = {
     function formKey(payload = readForm()) {
       return JSON.stringify({
         super_topic: payload.super_topic || "",
+        report_mode: payload.report_mode || "weekly",
+        issue: payload.issue || "",
+        report_month: payload.report_month || "",
+        birthday_year: payload.birthday_year || "",
+        report_exports: payload.report_exports || [],
         cookie_present: Boolean(payload.cookie),
         cookie_length: String(payload.cookie || "").length,
         window_start: payload.window_start || "",
@@ -188,6 +193,10 @@ window.WeiboPreflight = {
         return false;
       }
       if (!cached?.preflight?.checks?.length) return false;
+      if (cached.form_key !== formKey()) {
+        clearCache();
+        return false;
+      }
       renderInline(cached.preflight, {
         collapsed: Boolean(cached.collapsed),
         restore: true,

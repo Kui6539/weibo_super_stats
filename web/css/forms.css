@@ -163,6 +163,16 @@
   grid-template-columns: repeat(auto-fit, minmax(100px, 1fr));
 }
 
+.period-hint {
+  margin: -5px 0 14px;
+  line-height: 1.5;
+}
+
+.field input:disabled {
+  cursor: not-allowed;
+  opacity: 0.52;
+}
+
 .button-row {
   display: flex;
   flex-wrap: wrap;
@@ -205,7 +215,7 @@
 .cookie-panel {
   border: 1px solid var(--glass-border);
   border-radius: 8px;
-  padding: 13px;
+  padding: 9px 12px;
   margin-bottom: 14px;
   background: rgba(255, 255, 255, 0.06);
 }
@@ -627,4 +637,128 @@
 .preflight-actions {
     flex-direction: column;
   }
+}
+
+/* The setup card may share a narrow column with the report preview. */
+.form-panel {
+  container: settings / inline-size;
+}
+
+.config-switches, .login-row, .login-state, .field-heading,
+.package-picker, .birthday-collect {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.config-switches { gap: 12px; }
+.disclosure-toggle::after {
+  content: "";
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin: 0 2px 3px 10px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: rotate(45deg);
+}
+.disclosure-toggle[aria-expanded="true"]::after {
+  transform: rotate(225deg);
+  margin-bottom: 0;
+}
+
+.login-actions {
+  display: grid;
+  gap: 8px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  width: min(100%, 260px);
+  margin-left: auto;
+}
+.login-actions .small-button { min-width: 0; padding-inline: 6px; }
+.login-row, .field-heading { justify-content: space-between; }
+.login-state { font-size: 13px; }
+.login-state strong { font-weight: 600; }
+.login-options {
+  display: grid;
+  gap: 11px;
+  margin-top: 10px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+.login-options .cookie-quick-actions { margin: 0; }
+.login-options .cookie-editor { margin-top: 0; }
+.login-options .cookie-quick-actions button { width: auto; }
+.offline-hidden { display: none !important; }
+.publication-fields { align-items: end; }
+.publication-fields.single { grid-template-columns: minmax(0, 1fr); }
+.field-heading { font-size: 13px; }
+button.info-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 22px;
+  font: inherit;
+  font-size: 12px;
+  padding: 1px 3px;
+  background: none;
+  color: var(--muted);
+  border: none;
+  box-shadow: none;
+}
+button.info-button::before {
+  content: "?";
+  border: 1px solid currentColor;
+  width: 14px;
+  height: 14px;
+  line-height: 14px;
+  font-size: 11px;
+  border-radius: 50%;
+  text-align: center;
+}
+button.info-button:hover, button.info-button:focus-visible { color: var(--text); }
+.publication-dialog {
+  width: min(460px, calc(100% - 32px));
+  max-height: 80vh;
+  padding: 22px 24px;
+  border-radius: 14px;
+  background: var(--bg);
+  border: 1px solid var(--glass-border);
+  color: var(--text);
+  box-shadow: var(--shadow);
+}
+.publication-dialog::backdrop {
+  background: rgba(0, 0, 0, .5);
+  backdrop-filter: blur(4px);
+}
+.publication-dialog .section-title { flex-direction: row; align-items: center; }
+.publication-dialog p { line-height: 1.8; margin: 14px 0 0; font-size: 14px; }
+.special-options {
+  display: grid;
+  gap: 12px;
+  margin-bottom: 16px;
+  font-size: 13px;
+}
+.special-options input[type=checkbox] { vertical-align: middle; accent-color: var(--text); }
+.special-options .field textarea { min-height: 70px; }
+.package-picker, .birthday-collect { align-items: end; gap: 12px; }
+.package-picker { margin-bottom: 12px; }
+.package-picker .field, .birthday-collect .field { flex: 2 1 190px; }
+.birthday-collect > label:not(.field) { padding: 9px 0; }
+#birthdaySelection { padding: 7px; font-size: 13px; }
+#birthdaySelection::file-selector-button {
+  border: 1px solid var(--line);
+  color: var(--text);
+  background: var(--soft-line);
+  padding: 5px 8px;
+  border-radius: 4px;
+  cursor: pointer;
+  margin-right: 10px;
+}
+@container settings (max-width: 460px) {
+  .login-actions { flex: 1 0 100%; }
+  .publication-fields { grid-template-columns: 1fr; }
+  .package-picker .field { flex-basis: 100%; }
+  .birthday-collect .field { flex-basis: 100%; }
 }

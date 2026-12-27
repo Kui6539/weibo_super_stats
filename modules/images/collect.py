@@ -3,11 +3,13 @@ from __future__ import annotations
 from typing import Any
 
 from modules.weibo_url import normalize_image_url
+from .media_policy import still_urls
+from .url_extract import dedup_image_urls
 
 
 def collect_post_images(post: dict[str, Any]) -> list[dict[str, Any]]:
     post_id = str(post.get("post_id") or "")
-    urls = _split_urls(post.get("original_image_urls") or post.get("image_urls"))
+    urls = still_urls(post) if "original_image_urls" in post or post.get("has_video") else _split_urls(post.get("image_urls"))
     return [
         {"post_id": post_id, "type": "post_image", "url": normalize_image_url(url), "index": idx}
         for idx, url in enumerate(_dedup(urls), start=1)
@@ -53,10 +55,4 @@ def _split_urls(value: Any) -> list[str]:
 
 
 def _dedup(values: list[str]) -> list[str]:
-    seen = set()
-    result = []
-    for value in values:
-        if value not in seen:
-            seen.add(value)
-            result.append(value)
-    return result
+    return dedup_image_urls(values)

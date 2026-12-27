@@ -37,6 +37,7 @@ window.WeiboParticles = {
       if (!particlePointer || !ui.particleLayer) return;
       const radius = 150;
       const maxOffset = 66;
+      const updates = [];
       for (const particle of ui.particleLayer.children) {
         const rect = particle.getBoundingClientRect();
         const centerX = rect.left + rect.width / 2;
@@ -45,13 +46,15 @@ window.WeiboParticles = {
         const dy = centerY - particlePointer.y;
         const distance = Math.hypot(dx, dy);
         if (!distance || distance > radius) {
-          particle.style.setProperty("--repel-x", "0px");
-          particle.style.setProperty("--repel-y", "0px");
+          updates.push([particle, 0, 0]);
           continue;
         }
         const force = ((radius - distance) / radius) ** 2 * maxOffset;
-        particle.style.setProperty("--repel-x", `${((dx / distance) * force).toFixed(2)}px`);
-        particle.style.setProperty("--repel-y", `${((dy / distance) * force).toFixed(2)}px`);
+        updates.push([particle, (dx / distance) * force, (dy / distance) * force]);
+      }
+      for (const [particle, x, y] of updates) {
+        particle.style.setProperty("--repel-x", `${x.toFixed(2)}px`);
+        particle.style.setProperty("--repel-y", `${y.toFixed(2)}px`);
       }
     }
 

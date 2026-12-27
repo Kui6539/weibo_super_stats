@@ -12,13 +12,14 @@ from export.reexport import reexport_from_cache
 class ReexportTests(unittest.TestCase):
     def test_reexport_from_cache_updates_manifest_without_network(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            run_dir = Path(tmp)
+            run_dir = Path(tmp) / "run"
             store = CacheStore(run_dir)
             post = {
                 "post_id": "123",
                 "user_name": "作者",
                 "publish_time": "2026-05-01 12:00",
-                "content": "正文",
+                "content": "#warma#正文 #其他[超话]#",
+                "raw_content": "#warma#正文 #其他[超话]#",
                 "post_url": "https://weibo.com/123",
                 "likes": 1,
                 "comments": 0,
@@ -43,10 +44,17 @@ class ReexportTests(unittest.TestCase):
             self.assertFalse((run_dir / "warma_weekly_report_01.docx").exists())
             self.assertTrue((run_dir / "weibo_posts.csv").exists())
             self.assertNotIn("cookie", str(manifest).lower())
+            for filename in ("weekly_report.md", "weibo_posts.csv"):
+                text = (run_dir / filename).read_text(encoding="utf-8-sig")
+                self.assertIn("正文", text)
+                self.assertNotIn("#warma#", text)
+                self.assertNotIn("#其他[超话]#", text)
+            self.assertEqual(store.read_stage("posts_scored")[0]["content"], post["content"])
+            self.assertEqual(store.read_stage("selected_posts")[0]["raw_content"], post["raw_content"])
 
     def test_reexport_restores_image_paths_from_manifest(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            run_dir = Path(tmp)
+            run_dir = Path(tmp) / "run"
             image_dir = run_dir / "images" / "01_author_123"
             image_dir.mkdir(parents=True)
             post_image = image_dir / "post_01.jpg"

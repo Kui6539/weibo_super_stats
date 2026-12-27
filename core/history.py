@@ -2,13 +2,16 @@ from __future__ import annotations
 
 import json
 import shutil
+import threading
+from functools import wraps
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from core.cache import CacheStore, read_manifest, sanitize_for_cache
+from core.cache import CacheStore, _atomic_write_json, read_manifest, sanitize_for_cache
 from core.config import load_saved_config
-from core.errors import ConfigError
+from core.errors import CacheError, ConfigError
+from core.resume import checkpoint
 from core.paths import is_relative_to, normalize_output_dir
 from modules.topic import build_report_title, format_report_title_with_issue, normalize_issue_value
 from modules.weibo_url import parse_super_topic_id
@@ -16,6 +19,15 @@ from modules.weibo_url import parse_super_topic_id
 ROOT_DIR = Path(__file__).resolve().parents[1]
 HISTORY_PATH = ROOT_DIR / "weibo_stats_history.json"
 HISTORY_VERSION = 1
+_history_lock = threading.RLock()
+
+
+def _serialized(update):
+    @wraps(update)
+    def locked(*args, **kwargs):
+        with _history_lock:
+            return update(*args, **kwargs)
+    return locked
 
 
 def load_history(path: Path | None = None) -> dict[str, Any]:
@@ -35,10 +47,11 @@ def load_history(path: Path | None = None) -> dict[str, Any]:
 def save_history(history: dict[str, Any], path: Path | None = None) -> dict[str, Any]:
     history_path = path or HISTORY_PATH
     clean = sanitize_history(history)
-    history_path.write_text(json.dumps(clean, ensure_ascii=False, indent=2, default=str) + "\n", encoding="utf-8")
+    _atomic_write_json(history_path, clean)
     return clean
 
 
+@_serialized
 def add_history_item_from_manifest(report_dir: Path, manifest: dict[str, Any]) -> dict[str, Any]:
     history = load_history()
     item = history_item_from_manifest(report_dir, manifest)
@@ -49,6 +62,7 @@ def add_history_item_from_manifest(report_dir: Path, manifest: dict[str, Any]) -
     return save_history(history)
 
 
+@_serialized
 def scan_output_history(output_dir: str | Path = "output") -> dict[str, Any]:
     import re
     run_dir_re = re.compile(r"^\d{8}_\d{6}$")
@@ -80,6 +94,7 @@ def scan_output_history(output_dir: str | Path = "output") -> dict[str, Any]:
     return {"history": history, "items": history["items"], "scanned": scanned, "warnings": warnings}
 
 
+@_serialized
 def remove_history_item(run_id: str) -> dict[str, Any]:
     history = load_history()
     clean_id = str(run_id or "").strip()
@@ -106,6 +121,8 @@ def find_history_duplicate(super_topic: Any, issue: Any, *, skip_run_id: str | N
         return None
     skip_id = str(skip_run_id or "").strip()
     for item in get_history_items():
+        if item.get("report_mode", "weekly") != "weekly":
+            continue
         if skip_id and str(item.get("run_id") or "") == skip_id:
             continue
         item_topic_id, item_issue = canonical_topic_issue(
@@ -133,7 +150,8 @@ def normalize_history_item(item: dict[str, Any]) -> dict[str, Any]:
     report_dir = str(item.get("report_dir") or "").replace("\\", "/")
     manifest_path = str(item.get("manifest_path") or "").replace("\\", "/")
     report_title = str(item.get("report_title") or "").strip()
-    issue = normalize_issue_value(item.get("issue"))
+    mode = str(item.get("report_mode") or "weekly")
+    issue = normalize_issue_value(item.get("issue")) if mode == "weekly" else ""
     super_topic = str(item.get("super_topic") or "")
     super_topic_name = str(item.get("super_topic_name") or "")
     title_with_issue = _history_title_with_issue(
@@ -141,6 +159,7 @@ def normalize_history_item(item: dict[str, Any]) -> dict[str, Any]:
         issue=issue,
         super_topic_name=super_topic_name,
         super_topic=super_topic,
+        report_mode=mode,
     )
     return sanitize_for_cache(
         {
@@ -153,14 +172,18 @@ def normalize_history_item(item: dict[str, Any]) -> dict[str, Any]:
             "report_title": report_title,
             "issue": issue,
             "title_with_issue": title_with_issue,
+            "report_mode": mode,
+            "report_month": str(item.get("report_month") or ""),
             "window_start": str(item.get("window_start") or ""),
             "window_end": str(item.get("window_end") or ""),
             "selected_count": _int(item.get("selected_count")),
             "total_posts": _int(item.get("total_posts")),
+            "eligible_count": item.get("eligible_count"),
             "candidate_count": _int(item.get("candidate_count")),
             "status": str(item.get("status") or "unknown"),
             "report_dir": report_dir,
             "manifest_path": manifest_path,
+            "checkpoint": str(item.get("checkpoint") or ""),
             "has_cache": bool(item.get("has_cache")),
             "can_reexport": bool(item.get("can_reexport")),
             "files": dict(item.get("files") or {}),
@@ -172,9 +195,22 @@ def normalize_history_item(item: dict[str, Any]) -> dict[str, Any]:
     )
 
 
+def _history_total(store: CacheStore, manifest: dict) -> int:
+    total = _int(manifest.get("total_posts"))
+    if manifest.get("counts_version") or total != _int(manifest.get("selected_count")) or manifest.get("report_mode") == "activity":
+        return total
+    # Older weekly manifests put selected_count in both fields. Never rewrite them.
+    try:
+        stats = store.read_stage("community_stats")
+        return _int(stats["all_posts_summary"]["total_posts"]) or total
+    except (CacheError, OSError, ValueError, KeyError, TypeError):
+        return total
+
+
 def history_item_from_manifest(report_dir: Path, manifest: dict[str, Any]) -> dict[str, Any]:
     report_dir = report_dir.resolve()
-    cache_status = CacheStore(report_dir).get_cache_status()
+    store = CacheStore(report_dir)
+    cache_status = store.availability()
     files = manifest.get("files") if isinstance(manifest.get("files"), dict) else {}
     item = {
         "run_id": str(manifest.get("run_id") or report_dir.name),
@@ -185,14 +221,18 @@ def history_item_from_manifest(report_dir: Path, manifest: dict[str, Any]) -> di
         "super_topic_id": str(manifest.get("super_topic_id") or ""),
         "report_title": str(manifest.get("report_title") or ""),
         "issue": str(manifest.get("issue") or ""),
+        "report_mode": str(manifest.get("report_mode") or "weekly"),
+        "report_month": str(manifest.get("report_month") or ""),
         "window_start": str(manifest.get("window_start") or ""),
         "window_end": str(manifest.get("window_end") or ""),
         "selected_count": _int(manifest.get("selected_count")),
-        "total_posts": _int(manifest.get("total_posts")),
+        "total_posts": _history_total(store, manifest),
+        "eligible_count": manifest.get("eligible_count"),
         "candidate_count": _int(manifest.get("candidate_count")),
         "status": str(manifest.get("status") or "unknown"),
         "report_dir": _rel_project(report_dir),
         "manifest_path": _rel_project(report_dir / "manifest.json"),
+        "checkpoint": checkpoint(report_dir, store=store) if manifest.get("report_mode", "weekly") in {"weekly", "monthly"} else "",
         "has_cache": bool(cache_status.get("has_cache")),
         "can_reexport": bool(cache_status.get("can_reexport")),
         "files": {
@@ -204,6 +244,8 @@ def history_item_from_manifest(report_dir: Path, manifest: dict[str, Any]) -> di
             "weibo_body": _file_exists(report_dir, files.get("weibo_body")),
             "images": _dir_exists(report_dir, files.get("images") or files.get("images_dir")),
             "image_report": _file_exists(report_dir, files.get("image_report_preview")) or _docx_exists(report_dir, files.get("image_report_pages")),
+            "activity_review": _file_exists(report_dir, files.get("activity_review")),
+            "activity_data": _file_exists(report_dir, files.get("activity_data_json")),
         },
         "warnings_count": len(list(manifest.get("warnings") or [])),
         "failed_images_count": _int(manifest.get("failed_image_count") or len(list(manifest.get("failed_images") or []))),
@@ -240,14 +282,26 @@ def _empty_history() -> dict[str, Any]:
 
 def _incomplete_history_item(run_dir: Path) -> dict[str, Any]:
     run_dir = run_dir.resolve()
-    cache_status = CacheStore(run_dir).get_cache_status()
+    store = CacheStore(run_dir)
+    cache_status = store.availability()
     created_at = ""
     try:
         created_at = datetime.strptime(run_dir.name, "%Y%m%d_%H%M%S").strftime("%Y-%m-%d %H:%M:%S")
     except ValueError:
         pass
+    try:
+        config = store.read_stage("run_config") or {}
+        mode = config.get("report_mode", "weekly")
+    except (AttributeError, ValueError, OSError, CacheError):
+        config, mode = {}, "weekly"
     return normalize_history_item({
         "run_id": run_dir.name,
+        "super_topic_name": config.get("super_topic_name"),
+        "report_title": config.get("report_title"),
+        "report_month": config.get("report_month"),
+        "issue": config.get("issue"),
+        "report_mode": mode,
+        "checkpoint": checkpoint(run_dir, store=store) if mode in {"weekly", "monthly"} else "",
         "created_at": created_at,
         "status": "incomplete",
         "report_dir": _rel_project(run_dir),
@@ -270,8 +324,9 @@ def _history_title_with_issue(
     issue: str,
     super_topic_name: str,
     super_topic: str,
+    report_mode: str,
 ) -> str:
-    base_title = report_title.strip() or build_report_title(super_topic_name, super_topic)
+    base_title = report_title.strip() or build_report_title(super_topic_name, super_topic, report_mode)
     return format_report_title_with_issue(base_title, issue) or base_title
 
 

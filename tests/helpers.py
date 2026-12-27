@@ -39,7 +39,10 @@ def make_temp_run_dir() -> Iterator[Path]:
         old_cache_root = os.environ.get(CACHE_ROOT_ENV)
         os.environ[CACHE_ROOT_ENV] = str(Path(tmp) / ".project_cache")
         try:
-            yield Path(tmp)
+            # Keep the run, its sibling ZIP and its project cache disposable.
+            run_dir = Path(tmp) / "20261215_123456"
+            run_dir.mkdir()
+            yield run_dir
         finally:
             if old_cache_root is None:
                 os.environ.pop(CACHE_ROOT_ENV, None)

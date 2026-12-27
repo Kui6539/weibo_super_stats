@@ -16,3 +16,10 @@ class ExportContext:
     warnings: list[str] = field(default_factory=list)
     failed_images: list[dict[str, Any]] = field(default_factory=list)
     reexport: bool = False
+
+    def __post_init__(self):
+        from modules.images.media_policy import sanitize_still_media
+        for post in self.selected_posts:
+            sanitize_still_media(post)
+            if post.get("media_status") == "needs_refresh":
+                self.warnings.append(f"帖子 {post.get('post_id')} 的旧混合媒体缓存未确认独立配图，请重新抓取；本次不展示未核实图片。")

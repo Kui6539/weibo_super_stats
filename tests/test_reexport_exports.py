@@ -15,7 +15,7 @@ FIXTURE_DIR = Path(__file__).parent / "fixtures"
 class ReexportExportsTests(unittest.TestCase):
     def test_reexport_generates_all_report_files_without_network(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            run_dir = Path(tmp)
+            run_dir = Path(tmp) / "run"
             store = CacheStore(run_dir)
             posts = json.loads((FIXTURE_DIR / "sample_posts_scored.json").read_text(encoding="utf-8"))
             selected = json.loads((FIXTURE_DIR / "sample_selected_posts.json").read_text(encoding="utf-8"))

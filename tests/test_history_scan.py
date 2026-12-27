@@ -4,14 +4,18 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import core.history as history
-from core.cache import CacheStore
+from core.cache import CACHE_ROOT_ENV, CacheStore
 
 
 class HistoryScanTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp_history = tempfile.TemporaryDirectory()
+        env = patch.dict("os.environ", {CACHE_ROOT_ENV: str(Path(self.tmp_history.name) / "cache")})
+        env.start()
+        self.addCleanup(env.stop)
         self.old_history_path = history.HISTORY_PATH
         history.HISTORY_PATH = Path(self.tmp_history.name) / "weibo_stats_history.json"
         self.output_root = Path.cwd() / "output"

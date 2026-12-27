@@ -24,6 +24,11 @@ window.WeiboTopicPreview = {
 
     function scheduleRefresh(delay = 520) {
       clearTimeout(timer);
+      sequence += 1;
+      if (fields.reportMode.value !== "weekly") {
+        ui.topicMeta.classList.add("hidden");
+        return;
+      }
       const superTopic = fields.superTopic.value.trim();
       if (superTopic !== lastSuperTopic) {
         lastSuperTopic = superTopic;

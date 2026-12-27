@@ -12,6 +12,7 @@ window.WeiboImagePreview = {
     let pages = [];
     let currentIndex = 0;
     let currentMdPath = "";
+    let currentRunDir = "";
     let currentPreviewHtmlPath = "";
     let onBeforeShow = null;
 
@@ -22,14 +23,14 @@ window.WeiboImagePreview = {
     function setPages(options = {}) {
       const list = Array.isArray(options.pages) ? options.pages.slice() : [];
       const incomingMd = options.mdPath !== undefined ? String(options.mdPath || "") : currentMdPath;
-      const previewPath = options.previewHtml !== undefined ? String(options.previewHtml || "") : currentPreviewHtmlPath;
       const sameList =
         list.length === pages.length &&
         list.every((item, idx) => normalizePagePath(item) === normalizePagePath(pages[idx]));
       const sameMd = incomingMd === currentMdPath;
       pages = list;
       currentMdPath = incomingMd;
-      currentPreviewHtmlPath = previewPath;
+      currentRunDir = String(options.runDir || "");
+      currentPreviewHtmlPath = String(options.previewHtml || "");
       if (!sameList || !sameMd) {
         currentIndex = 0;
       }
@@ -44,6 +45,7 @@ window.WeiboImagePreview = {
       pages = [];
       currentIndex = 0;
       currentMdPath = "";
+      currentRunDir = "";
       currentPreviewHtmlPath = "";
       hide();
       updateAvailability();
@@ -132,11 +134,8 @@ window.WeiboImagePreview = {
     }
 
     function openInNewWindow() {
-      const target = pages.length
-        ? buildAssetUrl(pages[currentIndex])
-        : currentPreviewHtmlPath
-          ? buildAssetUrl(currentPreviewHtmlPath)
-          : "";
+      const page = pages[currentIndex] || (currentMdPath && currentPreviewHtmlPath);
+      const target = page ? buildAssetUrl(page) : "";
       if (!target) {
         showToast("当前没有可打开的长图。", "warning");
         return;
@@ -200,6 +199,7 @@ window.WeiboImagePreview = {
       const params = new URLSearchParams();
       params.set("path", text);
       if (currentMdPath) params.set("md_path", currentMdPath);
+      else if (currentRunDir) params.set("run_dir", currentRunDir);
       if (options.bust) params.set("_t", String(Date.now()));
       return `/api/report-asset?${params.toString()}`;
     }
@@ -219,7 +219,7 @@ window.WeiboImagePreview = {
       if (!/^[a-zA-Z]:\//.test(text) && !text.startsWith("/")) {
         return text;
       }
-      const baseDir = normalizeSlashes(dirname(currentMdPath));
+      const baseDir = normalizeSlashes(dirname(currentMdPath) || currentRunDir).replace(/\/+$/, "");
       if (!baseDir) {
         return text;
       }

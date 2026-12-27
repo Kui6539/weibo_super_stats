@@ -106,6 +106,7 @@ def write_summary_txt(
     all_posts_summary: dict[str, Any] | None = None,
     carryover_hours: int = 0,
     format_leaderboard_line: Callable[..., str] | None = None,
+    report_mode: str = "weekly",
 ) -> None:
     lines = [
         f"入选帖子数(导出): {summary['total_posts']}",
@@ -121,8 +122,8 @@ def write_summary_txt(
     if carryover > 0:
         lines.append(f"统计保险窗口: 截止前{carryover}小时发帖顺延到下一期")
 
-    _append_distribution(lines, summary, all_posts_summary)
-    _append_active_period(lines, active_period)
+    _append_distribution(lines, summary, all_posts_summary, report_mode=report_mode)
+    _append_active_period(lines, active_period, report_mode=report_mode)
     _append_leaderboards(lines, leaderboards, format_leaderboard_line)
 
     txt_path.parent.mkdir(parents=True, exist_ok=True)
@@ -156,7 +157,12 @@ def calc_date_distribution_fit(all_dist: dict[str, int], selected_dist: dict[str
     }
 
 
-def _append_distribution(lines: list[str], summary: dict[str, Any], all_posts_summary: dict[str, Any] | None) -> None:
+def _append_distribution(
+    lines: list[str],
+    summary: dict[str, Any],
+    all_posts_summary: dict[str, Any] | None,
+    report_mode: str = "weekly",
+) -> None:
     if all_posts_summary is None:
         lines.append("")
         lines.append("按日期发帖数:")
@@ -164,13 +170,16 @@ def _append_distribution(lines: list[str], summary: dict[str, Any], all_posts_su
             lines.append(f"- {day}: {count}")
         return
 
-    lines.append(f"当周全部帖子数: {int(all_posts_summary.get('total_posts', 0) or 0)}")
+    mode = str(report_mode or "").strip().lower()
+    period_label = "本次活动" if mode == "activity" else "当月" if mode == "monthly" else "当周"
+    selected_count = int(summary.get("total_posts", 0) or 0)
+    lines.append(f"{period_label}全部帖子数: {int(all_posts_summary.get('total_posts', 0) or 0)}")
     all_dist = dict(all_posts_summary.get("posts_by_date") or {})
     selected_dist = dict(summary.get("posts_by_date") or {})
     fit_info = calc_date_distribution_fit(all_dist, selected_dist)
-    lines.extend(["", "按日期发帖数（当周全部帖子）:"])
+    lines.extend(["", f"按日期发帖数（{period_label}全部帖子）:"])
     lines.extend([f"- {day}: {count}" for day, count in all_dist.items()] or ["- 无数据"])
-    lines.extend(["", "当周入选帖子（Top15）按日期发帖数:"])
+    lines.extend(["", f"{period_label}入选帖子（Top{selected_count}）按日期发帖数:"])
     lines.extend([f"- {day}: {count}" for day, count in selected_dist.items()] or ["- 无数据"])
     lines.extend(
         [
@@ -184,7 +193,11 @@ def _append_distribution(lines: list[str], summary: dict[str, Any], all_posts_su
     )
 
 
-def _append_active_period(lines: list[str], active_period: dict[str, Any] | None) -> None:
+def _append_active_period(
+    lines: list[str],
+    active_period: dict[str, Any] | None,
+    report_mode: str = "weekly",
+) -> None:
     if active_period is None:
         return
     lines.extend(["", "活跃时段分析:"])
@@ -204,7 +217,8 @@ def _append_active_period(lines: list[str], active_period: dict[str, Any] | None
     lines.append(f"- 两小时高峰: {start:02d}:00-{(start + 2) % 24:02d}:00，共 {two_count} 帖")
     lines.append(f"- 单小时低谷: {low_hour:02d}:00-{low_hour:02d}:59，共 {low_hour_count} 帖")
     lines.append(f"- 两小时低谷: {low_start:02d}:00-{(low_start + 2) % 24:02d}:00，共 {low_two_count} 帖")
-    lines.append(f"- 建议固定周统计时间: 每周 {rec:02d}:00")
+    if str(report_mode or "").strip().lower() == "weekly":
+        lines.append(f"- 建议固定周统计时间: 每周 {rec:02d}:00")
 
 
 def _append_leaderboards(
@@ -215,6 +229,7 @@ def _append_leaderboards(
     if leaderboards is None:
         return
     formatter = format_line or _fallback_leaderboard_line
+    empty = "本期未收录评论者" if leaderboards.get("manually_selected") else "暂无评论数据"
     lines.extend(["", "评论数量榜 Top3:"])
     count_rows = list(leaderboards.get("comment_count_top3") or [])
     lines.extend(
@@ -222,13 +237,13 @@ def _append_leaderboards(
             f"- {formatter(item, include_hot=False, include_quality=False, include_like_total=False, include_post_span=True)}"
             for item in count_rows
         ]
-        or ["- 暂无评论数据"]
+        or [f"- {empty}"]
     )
     lines.extend(["", "评论质量榜 Top3:"])
     quality_rows = list(leaderboards.get("comment_quality_top3") or [])
     lines.extend(
         [f"- {formatter(item, include_hot=True, include_quality=False)}" for item in quality_rows]
-        or ["- 暂无评论数据"]
+        or [f"- {empty}"]
     )
 
 

@@ -121,8 +121,14 @@ window.WeiboPresets = {
     }
 
     function applyPreset(config) {
+      const extraUrls = document.getElementById("activityExtraUrls");
+      if (extraUrls) extraUrls.value = config.activity_extra_urls || "";
       if (config.super_topic !== undefined) fields.superTopic.value = config.super_topic || "";
       if (config.issue !== undefined) fields.issue.value = config.issue || "";
+      if (config.report_mode !== undefined) {
+        fields.reportMode.value = ["weekly", "monthly", "activity", "birthday"].includes(config.report_mode) ? config.report_mode : "weekly";
+      }
+      if (config.report_month !== undefined) fields.reportMonth.value = config.report_month || "";
       if (config.max_pages !== undefined) fields.maxPages.value = config.max_pages || 80;
       if (config.topic_comment_factor !== undefined) fields.topicCommentFactor.value = config.topic_comment_factor || 1;
       if (config.pause_seconds !== undefined) fields.pauseSeconds.value = config.pause_seconds || 1;
@@ -131,6 +137,9 @@ window.WeiboPresets = {
       if (config.author_reply_weight !== undefined) fields.authorReplyWeight.value = config.author_reply_weight ?? 0.2;
       if (config.repost_weight !== undefined) fields.repostWeight.value = config.repost_weight ?? 0.1;
       if (config.output_dir !== undefined) fields.outputDir.value = config.output_dir || "";
+      formController.applyBirthday(config);
+      formController.applyFormats(config.report_exports || []);
+      formController.syncPeriodMode();
       scheduleConfigSave?.();
     }
 

@@ -707,9 +707,9 @@ reexport 最低要求：
 
 失败路径：
 
-- `JobCancelled` -> 自动清理未完成 output/cache -> `cancelled`
-- `CrawlError` -> 自动清理未完成 output/cache -> `failed`
-- 其他异常 -> 自动清理未完成 output/cache -> `failed`，错误文本中包含异常类型
+- `JobCancelled` -> 保留检查点和诊断，清理无可恢复数据的临时目录 -> `cancelled`
+- `CrawlError` -> 保留检查点和诊断，清理无可恢复数据的临时目录 -> `failed`
+- 其他异常 -> 保留检查点和诊断，清理无可恢复数据的临时目录 -> `failed`，错误文本中包含异常类型
 
 前端 `web/js/task.js` 通过 `/api/status` 轮询，不要随意破坏 job snapshot 结构。
 

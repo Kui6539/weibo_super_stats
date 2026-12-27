@@ -3,9 +3,11 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from core.cache import CacheStore
 from core.crawl_types import CrawlConfig
+from core.errors import CacheError, JobCancelled
 from core.job import CrawlJob, cleanup_cancelled_artifacts, cleanup_incomplete_artifacts
 
 
@@ -50,6 +52,20 @@ class CancelCleanupTests(unittest.TestCase):
             self.assertIn(str((cache_root / run_dir.name).resolve()), result["deleted_dirs"])
             self.assertEqual(result["errors"], [])
 
+    def test_cleanup_retains_checkpoints_and_failure_diagnostics(self) -> None:
+        for stage in ("posts_scored", "run_failure", "manual_selection"):
+            with self.subTest(stage=stage), tempfile.TemporaryDirectory() as tmp:
+                output = Path(tmp) / "output"
+                folder = output / "20260602_010101"
+                folder.mkdir(parents=True)
+                store = CacheStore(folder, cache_root=Path(tmp) / "cache")
+                store.write_stage(stage, {"saved": True})
+                result = cleanup_incomplete_artifacts(folder, output, store)
+                self.assertTrue(folder.exists())
+                self.assertEqual(store.read_stage(stage), {"saved": True})
+                self.assertFalse(result["deleted_dirs"])
+                self.assertTrue(result["skipped"])
+
     def test_cleanup_cancelled_artifacts_preserves_completed_manifest(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
@@ -92,6 +108,18 @@ class CancelCleanupTests(unittest.TestCase):
         self.assertTrue(accepted)
         self.assertEqual(job.status, "awaiting_selection")
         self.assertTrue(job.cancel_requested.is_set())
+
+    def test_cleanup_error_never_masks_worker_terminal_state(self) -> None:
+        for cause, status in ((OSError("failure"), "failed"), (JobCancelled("stop"), "cancelled")):
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as tmp:
+                job = CrawlJob(CrawlConfig("fixture", ""), Path(tmp))
+                with (
+                    patch("core.job.make_run_dir", side_effect=cause),
+                    patch("core.job.cleanup_incomplete_artifacts", side_effect=CacheError("cannot read cache")),
+                ):
+                    job._run()
+                self.assertEqual(job.status, status)
+                self.assertIn("CacheError", job.snapshot()["artifact_cleanup"]["errors"][0])
 
     def test_failed_cleanup_records_artifact_cleanup_snapshot(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

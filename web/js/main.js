@@ -4,6 +4,8 @@ const fields = {
   superTopic: $("superTopic"),
   issue: $("issue"),
   cookie: $("cookie"),
+  reportMode: $("reportMode"),
+  reportMonth: $("reportMonth"),
   windowStart: $("windowStart"),
   windowEnd: $("windowEnd"),
   maxPages: $("maxPages"),
@@ -99,6 +101,9 @@ const ui = {
   logDragHandle: $("logDragHandle"),
   candidatePanel: $("candidatePanel"),
   candidateList: $("candidateList"),
+  candidateFilterbar: $("candidateFilterbar"),
+  commentTabs: $("commentTabs"),
+  commentSearch: $("commentSearch"),
   pickCount: $("pickCount"),
   resultPanel: $("resultPanel"),
   resultList: $("resultList"),
@@ -116,10 +121,14 @@ const ui = {
   cookieSummary: $("cookieSummary"),
   cookieStateBadge: $("cookieStateBadge"),
   cookieEditor: $("cookieEditor"),
+  loginOptions: $("loginOptions"),
   advancedFields: $("advancedFields"),
   topicMeta: $("topicMeta"),
   topicNameText: $("topicNameText"),
   topicPreviewMessage: $("topicPreviewMessage"),
+  reportMonthField: $("reportMonthField"),
+  weeklyWindowFields: $("weeklyWindowFields"),
+  periodHint: $("periodHint"),
   preflightPanel: $("preflightPanel"),
   preflightSummary: $("preflightSummary"),
   preflightList: $("preflightList"),
@@ -130,7 +139,6 @@ const ui = {
   helpDialog: $("helpDialog"),
   helpDragHandle: $("helpDragHandle"),
   helpContent: $("helpContent"),
-  helpPath: $("helpPath"),
   helpClose: $("helpCloseBtn"),
   helpSuppressAutoPopup: $("helpSuppressAutoPopup"),
   historyTopbar: $("historyTopbar"),
@@ -197,7 +205,10 @@ const themeController = window.WeiboTheme.createController({
   onChange: () => saveConfigNow(),
 });
 
+const publication = window.WeiboPublication.createController({ api, showToast, fields });
+
 const formController = window.WeiboForm.createController({
+  publication,
   fields,
   controls,
   ui,
@@ -270,6 +281,7 @@ previewController.setOnBeforeShow(() => imagePreviewController.hide());
 imagePreviewController.setOnBeforeShow(() => previewController.hide());
 
 const cacheController = window.WeiboCache.createController({
+  publication,
   ui,
   controls,
   api,
@@ -292,6 +304,7 @@ const presetController = window.WeiboPresets.createController({
   formController,
   scheduleConfigSave,
   onPresetApplied: () => {
+    preflightController.resetInline();
     topicPreviewController.resetIssueAutoState();
     topicPreviewController.scheduleRefresh(0);
   },
@@ -310,6 +323,17 @@ const historyController = window.WeiboHistory.createController({
   progressController,
   previewController,
   renderJob: (job) => taskController?.renderJob(job),
+  getCurrentJob: () => taskController?.getCurrentJob(),
+  startRecovery: async (runId, repair) => {
+    const response = await api("/api/history/resume", {
+      method: "POST", body: JSON.stringify({ run_id: runId, repair, cookie: fields.cookie.value.trim() }),
+    });
+    candidatesController.reset();
+    cacheController.resetPreviewCache();
+    previewController.reset();
+    taskController.renderJob(response.data?.job ?? response.job);
+    taskController.startPolling();
+  },
 });
 
 const outputCleanupController = window.WeiboOutputCleanup.createController({
@@ -367,6 +391,7 @@ const preflightController = window.WeiboPreflight.createController({
 });
 
 taskController = window.WeiboTask.createController({
+  publication,
   controls,
   api,
   setBusy,
@@ -380,8 +405,6 @@ taskController = window.WeiboTask.createController({
   logsController,
   candidatesController,
   cacheController,
-  presetController,
-  topicPreviewController,
   historyController,
   outputCleanupController,
   previewController,
@@ -455,17 +478,14 @@ configController
   .initDefaults()
   .then(async (defaults = {}) => {
     preflightController.restoreCache();
+    // Live status must not wait for scanning the output tree.
+    taskController.refreshStatus();
+    historyController.bootstrap();
     await presetController.load();
     topicPreviewController.resetIssueAutoState();
     topicPreviewController.scheduleRefresh(0);
-    await historyController.load();
-    await outputCleanupController.loadSummary();
-    await taskController.refreshStatus();
-    const suppressHelp = defaults.suppress_help_on_startup === true || defaults.suppress_help_on_startup === "true";
-    helpController.setSuppressAutoPopup(suppressHelp);
-    if (!suppressHelp) {
-      await helpController.load();
-    }
+    helpController.setSuppressAutoPopup(defaults.suppress_help_on_startup ?? true);
+    if (!helpController.isSuppressAutoPopup()) helpController.load();
   })
   .catch((err) => {
     appendClientLog(err.message);

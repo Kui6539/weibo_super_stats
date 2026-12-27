@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any, cast
 
 from openpyxl import Workbook
@@ -96,12 +97,21 @@ def write_posts_sheet(
         first_image_col = len(base_headers) + 1
         for row_idx, post in enumerate(posts, start=2):
             try:
-                add_images_to_sheet(ws, post, row_idx, first_image_col, max_embed_images)
+                add_images_to_sheet(ws, post, row_idx, first_image_col, max_embed_images, warnings=ctx.warnings)
             except Exception as err:
                 ctx.warnings.append(f"Excel 图片嵌入失败：{type(err).__name__}")
 
 
 def save_excel(workbook, path: Path) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
-    workbook.save(path)
+    # Saving can fail after the media have already been written. Publish only
+    # the complete workbook, leaving a previous good copy intact on failure.
+    stream = NamedTemporaryFile(dir=path.parent, prefix=".xlsx-", suffix=".tmp", delete=False)
+    staged = Path(stream.name)
+    try:
+        with stream:
+            workbook.save(stream)
+        staged.replace(path)
+    finally:
+        staged.unlink(missing_ok=True)
     return path

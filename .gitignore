@@ -26,3 +26,6 @@ Thumbs.db
 
 .playwright-mcp/
 .claude/
+.pytest_cache/
+.ruff_cache/
+/rejected_birthday_keyword_audit.json

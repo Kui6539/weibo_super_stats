@@ -3,33 +3,54 @@ window.WeiboHelp = {
     let dragState = null;
     let suppressAutoPopup = false;
     let preferenceSaveSeq = 0;
+    let loaded = false;
+    let loadingPromise = null;
 
     async function load() {
+      if (loaded) {
+        show();
+        return;
+      }
+      if (loadingPromise) {
+        await loadingPromise;
+        if (loaded) show();
+        return;
+      }
+      loadingPromise = loadContent();
+      try {
+        await loadingPromise;
+        if (loaded) show();
+      } finally {
+        loadingPromise = null;
+      }
+    }
+
+    async function loadContent() {
       try {
         const data = await api("/api/help-doc");
         ui.helpContent.innerHTML = previewController.renderMarkdown(data.markdown || "");
         previewController.bindImages(ui.helpContent);
-        ui.helpPath.textContent = data.path || "";
-        show();
+        loaded = true;
       } catch (err) {
         appendClientLog(err.message);
       }
     }
 
     function show() {
-      ui.helpDialog.style.left = "";
-      ui.helpDialog.style.top = "";
-      ui.helpDialog.style.transform = "";
       ui.helpOverlay.classList.add("visible");
       ui.helpOverlay.setAttribute("aria-hidden", "false");
-      document.body.classList.add("help-modal-open");
       ui.helpClose.focus();
     }
 
     function close() {
       ui.helpOverlay.classList.remove("visible");
       ui.helpOverlay.setAttribute("aria-hidden", "true");
-      document.body.classList.remove("help-modal-open");
+      if (dragState) stopDrag();
+      if (ui.helpDialog) {
+        ui.helpDialog.style.removeProperty("left");
+        ui.helpDialog.style.removeProperty("top");
+        ui.helpDialog.style.removeProperty("transform");
+      }
     }
 
     function setSuppressAutoPopup(value) {
@@ -82,7 +103,7 @@ window.WeiboHelp = {
     function dragDialog(event) {
       if (!dragState) return;
       const rect = ui.helpDialog.getBoundingClientRect();
-      const margin = 12;
+      const margin = 0;
       const maxLeft = Math.max(margin, window.innerWidth - rect.width - margin);
       const maxTop = Math.max(margin, window.innerHeight - rect.height - margin);
       const left = clamp(event.clientX - dragState.offsetX, margin, maxLeft);

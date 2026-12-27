@@ -20,8 +20,12 @@ from cookie_helper import (
     launch_debug_browser,
     normalize_browser_name,
 )
-from core.cache import CacheStore
+from core.birthday_runs import BirthdayExport, list_packages, resolve_package
+from core.crawl_types import CrawlConfig
+from core.cache import CacheStore, read_manifest
 from core.config import (
+    REPORT_MODE_WEEKLY,
+    normalize_report_mode,
     activate_preset,
     app_defaults,
     build_crawl_config,
@@ -35,12 +39,11 @@ from core.config import (
     save_preset,
     validate_config_payload,
 )
-from core.errors import WeiboStatsError, to_error_response
+from core.errors import CacheError, WeiboStatsError, to_error_response
 from core.history import (
     add_history_item_from_manifest,
     find_history_duplicate,
     find_history_item,
-    get_history_items,
     load_history,
     remove_history_item,
     resolve_history_report_dir,
@@ -54,6 +57,8 @@ from core.job import (
     get_current_job,
     serialize_job,
 )
+from core.resume import prepare_resume
+from core.run_guard import reserve_runs
 from core.output_cleanup import cleanup_output, cleanup_preview, output_summary
 from core.paths import is_relative_to, normalize_output_dir, safe_resolve
 from crawler import parse_super_topic_id
@@ -134,6 +139,21 @@ class AppRequestHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         path = urlparse(self.path).path
         try:
+            if path == "/api/birthday/packages":
+                json_ok(self, {"packages": list_packages()})
+                return
+            if path == "/api/birthday/open-review":
+                folder = resolve_package(parse_json_body(self).get("package"))
+                open_local_path(folder / "birthday_review.html")
+                json_ok(self, {"opened": True})
+                return
+            if path == "/api/birthday/export":
+                payload = parse_json_body(self)
+                folder = resolve_package(payload.get("package"))
+                plan = BirthdayExport.parse(payload)
+                job = create_job(CrawlConfig("", "", report_mode="birthday"), folder, birthday_export=plan)
+                json_ok(self, {"job": serialize_job(job)})
+                return
             if path == "/api/preflight":
                 self.handle_preflight()
                 return
@@ -163,6 +183,9 @@ class AppRequestHandler(BaseHTTPRequestHandler):
                 return
             if path == "/api/history/cache-status":
                 self.handle_history_cache_status()
+                return
+            if path == "/api/history/resume":
+                self.handle_resume()
                 return
             if path == "/api/history/reexport":
                 self.handle_history_reexport()
@@ -221,6 +244,9 @@ class AppRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/open-result-dir":
                 self.handle_open_result_dir()
                 return
+            if path == "/api/activity/open-review":
+                self.handle_activity_open_review()
+                return
             json_error(self, "NOT_FOUND", "接口不存在", "请检查请求地址。", HTTPStatus.NOT_FOUND)
         except CookieFetchError as err:
             console_log(f"Cookie 自动读取失败：{err}")
@@ -259,7 +285,9 @@ class AppRequestHandler(BaseHTTPRequestHandler):
         json_ok(self, {"job": snapshot}, job=snapshot)
 
     def handle_status(self) -> None:
-        snapshot = serialize_job(get_current_job())
+        job = get_current_job()
+        since = parse_qs(urlparse(self.path).query).get("since", [""])[0]
+        snapshot = job.snapshot(since=since) if job else None
         json_ok(self, {"job": snapshot}, job=snapshot)
 
     def handle_history(self) -> None:
@@ -271,7 +299,7 @@ class AppRequestHandler(BaseHTTPRequestHandler):
         job = get_current_job()
         if not job:
             raise ValueError("没有正在运行的任务。")
-        job.submit_selection(list(payload.get("indexes") or []))
+        job.submit_selection(list(payload.get("indexes") or []), payload.get("comment_selection"))
         snapshot = job.snapshot()
         json_ok(self, {"job": snapshot}, job=snapshot)
 
@@ -366,8 +394,9 @@ class AppRequestHandler(BaseHTTPRequestHandler):
             if not is_relative_to(report_dir, output_root) or not re.match(r"^\d{8}_\d{6}$", report_dir.name):
                 json_error(self, "DELETE_PATH_REJECTED", "拒绝删除非运行目录", "只能删除 output 下的时间戳运行目录。", HTTPStatus.BAD_REQUEST)
                 return
-            if report_dir.exists() and report_dir.is_dir():
-                shutil.rmtree(report_dir)
+            with reserve_runs(report_dir):
+                if report_dir.is_dir():
+                    shutil.rmtree(report_dir)
         history = remove_history_item(run_id)
         json_ok(self, {"history": history, "removed": run_id, "item": item}, history=history, removed=run_id, item=item)
 
@@ -376,6 +405,16 @@ class AppRequestHandler(BaseHTTPRequestHandler):
         run_dir = resolve_history_report_dir(str(payload.get("run_id") or ""))
         data = CacheStore(run_dir).get_cache_status()
         json_ok(self, data, **data)
+
+    def handle_resume(self) -> None:
+        payload = parse_json_body(self)
+        source = resolve_history_report_dir(str(payload.get("run_id") or ""))
+        if source.parent != (ROOT_DIR / "output").resolve():
+            raise ValueError("仅支持项目 output 下的历史任务。")
+        cfg, plan = prepare_resume(source, payload)
+        job = create_job(cfg, source.parent, resume=plan)
+        snapshot = serialize_job(job)
+        json_ok(self, {"job": snapshot}, job=snapshot)
 
     def handle_history_reexport(self) -> None:
         payload = parse_json_body(self)
@@ -388,6 +427,15 @@ class AppRequestHandler(BaseHTTPRequestHandler):
         if isinstance(data.get("manifest"), dict):
             add_history_item_from_manifest(run_dir, data["manifest"])
         json_ok(self, data, **data)
+
+    def handle_activity_open_review(self) -> None:
+        payload = parse_json_body(self)
+        run_dir = resolve_run_dir_from_payload(payload)
+        target = (run_dir / "activity_review.html").resolve()
+        if not is_relative_to(target, run_dir) or not target.is_file():
+            raise ValueError("该任务没有活动复核页面，请先生成活动复核包。")
+        open_local_path(target)
+        send_json(self, {"path": str(target)})
 
     def handle_history_open_dir(self) -> None:
         payload = parse_json_body(self)
@@ -502,8 +550,7 @@ class AppRequestHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         qs_md = parse_qs(parsed.query).get("md_path", [])
         if qs_md and qs_md[0]:
-            path = Path(qs_md[0])
-            report_path = path.resolve() if path.exists() and path.is_file() else None
+            report_path = resolve_report_file_path(qs_md[0])
         else:
             report_path = current_report_md_path()
         if not report_path:
@@ -518,10 +565,16 @@ class AppRequestHandler(BaseHTTPRequestHandler):
     def handle_report_asset(self) -> None:
         parsed = urlparse(self.path)
         qs = parse_qs(parsed.query)
+        if qs.get("run_dir"):
+            asset_path = resolve_exported_page(qs["run_dir"][0], qs.get("path", [""])[0])
+            if asset_path is None:
+                json_error(self, "ASSET_NOT_FOUND", "未找到导出的长图", "请检查长图是否已生成。", HTTPStatus.NOT_FOUND)
+                return
+            send_static_file(self, asset_path)
+            return
         qs_md = qs.get("md_path", [])
         if qs_md and qs_md[0]:
-            md_file = Path(qs_md[0])
-            report_path = md_file.resolve() if md_file.exists() and md_file.is_file() else None
+            report_path = resolve_report_file_path(qs_md[0])
         else:
             report_path = current_report_md_path()
         if not report_path:
@@ -674,7 +727,7 @@ def build_preflight(payload: dict[str, Any]) -> dict[str, Any]:
             "status": "error",
             "message": build_duplicate_topic_issue_message(duplicate),
         })
-    else:
+    elif normalize_report_mode(payload.get("report_mode")) == REPORT_MODE_WEEKLY:
         checks.append({
             "id": "duplicate_issue",
             "label": "周报期数",
@@ -691,6 +744,8 @@ def build_preflight(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def find_duplicate_topic_issue(payload: dict[str, Any]) -> dict[str, Any] | None:
+    if normalize_report_mode(payload.get("report_mode")) != REPORT_MODE_WEEKLY:
+        return None
     super_topic = str(payload.get("super_topic") or "").strip()
     issue = normalize_issue_value(payload.get("issue")) or str(calculate_weekly_issue(_topic_preview_reference(payload)))
     if not super_topic or not issue:
@@ -838,6 +893,25 @@ def current_result_dir_path() -> Path | None:
     return None
 
 
+def resolve_report_file_path(raw: str) -> Path | None:
+    """Resolve a report path while keeping preview reads inside known roots."""
+    value = str(raw or "").strip()
+    if not value:
+        return None
+    path = Path(value).expanduser()
+    path = (ROOT_DIR / path).resolve() if not path.is_absolute() else path.resolve()
+    try:
+        configured_output = normalize_output_dir(load_saved_config().get("output_dir")).resolve()
+    except Exception:
+        configured_output = (ROOT_DIR / "output").resolve()
+    allowed_roots = (ROOT_DIR.resolve(), configured_output)
+    if not any(is_relative_to(path, root) for root in allowed_roots):
+        return None
+    if path.suffix.lower() not in {".md", ".markdown"}:
+        return None
+    return path if path.is_file() else None
+
+
 def _rel_display_path(path: Path) -> str:
     try:
         return str(path.resolve().relative_to(ROOT_DIR.resolve())).replace("\\", "/")
@@ -850,6 +924,32 @@ def open_local_path(path: Path) -> None:
         os.startfile(str(path))
         return
     raise RuntimeError("当前系统不支持从页面打开本地目录。")
+
+
+def resolve_exported_page(raw_dir: str, rel_text: str) -> Path | None:
+    """JPG-only publications have no Markdown file to anchor their preview."""
+    try:
+        folder = Path(raw_dir).expanduser().resolve()
+        job = get_current_job()
+        result = job.snapshot().get("result") if job else None
+        if isinstance(result, dict) and result.get("run_dir") and Path(result["run_dir"]).resolve() == folder:
+            pages = result.get("image_report_pages")
+        else:
+            folder = resolve_run_dir_from_payload({"run_dir": raw_dir})
+            manifest = read_manifest(folder, {})
+            if not isinstance(manifest, dict) or manifest.get("tool") != "weibo_super_stats":
+                return None
+            files = manifest.get("files")
+            pages = files.get("image_report_pages") if isinstance(files, dict) else None
+        if not isinstance(pages, (list, tuple)):
+            return None
+        asset = resolve_report_asset_path(folder / "_placeholder", rel_text)
+        if asset and asset.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"}:
+            if any(isinstance(page, (str, Path)) and (folder / page).resolve() == asset for page in pages):
+                return asset
+    except (CacheError, OSError, ValueError, RuntimeError):
+        return None
+    return None
 
 
 def resolve_report_asset_path(report_path: Path, rel_text: str) -> Path | None:

@@ -75,6 +75,26 @@ class CandidateThumbnailTests(unittest.TestCase):
             self.assertEqual(cache_fetch_calls, [])
             self.assertTrue(any("缓存命中" in item["message"] for item in cache_hit_events))
 
+    def test_resume_reuses_by_url_after_reordering_and_skips_uncached_images(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = CacheStore(root / "20260602_010101", cache_root=root / "cache")
+            target = CacheStore(root / "20260602_020202", cache_root=root / "cache")
+            post = {"post_id": "1", "original_image_urls": "https://img.example.com/a.jpg"}
+            build_candidate_thumbnails([post], source, fetch_bytes=lambda *_: _sample_image_bytes())
+            posts = [{"post_id": "2", "original_image_urls": "https://img.example.com/b.jpg"}, dict(post)]
+            calls = []
+            result = build_candidate_thumbnails(
+                posts, target, reuse_from=source.cache_dir, fetch_bytes=lambda url, _: calls.append(url)
+            )
+            self.assertEqual(calls, [])
+            self.assertEqual(result["cache_hits"], 1)
+            self.assertEqual(result["downloaded"], 0)
+            self.assertEqual(posts[0]["candidate_thumbnail_count"], 0)
+            self.assertEqual(posts[1]["candidate_thumbnail_count"], 1)
+            self.assertIn(target.run_dir.name, posts[1]["candidate_thumbnail_urls"][0])
+            self.assertTrue(any((target.cache_dir / THUMBNAIL_DIR_NAME).glob("candidate_02_*.jpg")))
+
     def test_serialize_candidate_uses_cached_thumbnail_urls(self) -> None:
         post = {
             "user_name": "作者",

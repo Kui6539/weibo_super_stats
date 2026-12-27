@@ -101,6 +101,35 @@
   box-shadow: 0 14px 34px rgba(0, 0, 0, 0.28);
 }
 
+/* Completed stages stay visible as a compact trail; only the active/waiting
+   stage keeps a full detail line and progress bar. This prevents the monitor
+   from becoming a stack of identical finished bars during long crawls. */
+.progress-item.done {
+  padding-top: 8px;
+  padding-bottom: 8px;
+  background: rgba(255, 255, 255, 0.045);
+  box-shadow: none;
+}
+
+.progress-item.done .progress-head {
+  margin-bottom: 0;
+}
+
+.progress-item.done .progress-detail,
+.progress-item.done .progress-track {
+  display: none;
+}
+
+.progress-item.pending {
+  opacity: 0.68;
+  box-shadow: none;
+}
+
+.progress-item.pending .progress-detail,
+.progress-item.pending .progress-track {
+  display: none;
+}
+
 .progress-icon {
   width: 14px;
   height: 14px;

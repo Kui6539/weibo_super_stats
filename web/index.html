@@ -99,13 +99,17 @@
         <section class="panel form-panel" aria-label="抓取设置">
           <div class="section-title">
             <h2>抓取设置</h2>
-            <label class="mode-switch">
-              <input id="advancedModeToggle" type="checkbox" />
-              <span>高级模式</span>
-            </label>
+            <div class="config-switches">
+              <button type="button" id="presetToggleBtn" class="secondary small-button disclosure-toggle"
+                      aria-controls="presetPanel" aria-expanded="false">配置预设</button>
+              <label class="mode-switch">
+                <input id="advancedModeToggle" type="checkbox" aria-controls="advancedFields loginOptions" />
+                <span>高级模式</span>
+              </label>
+            </div>
           </div>
 
-          <div class="preset-bar" aria-label="配置预设">
+          <div id="presetPanel" class="preset-bar hidden" aria-label="配置预设">
             <label class="field preset-select-field">
               <span>配置预设</span>
               <select id="presetSelect"></select>
@@ -119,7 +123,7 @@
             </div>
           </div>
 
-          <label class="field wide">
+          <label class="field wide" id="topicField">
             <span>超话链接或 ID</span>
             <input id="superTopic" type="text" autocomplete="off" />
           </label>
@@ -143,56 +147,40 @@
           </div>
 
           <section id="cookiePanel" class="cookie-panel" aria-label="微博 Cookie">
-            <div class="cookie-summary">
-              <div>
-                <h3>微博 Cookie</h3>
-                <p id="cookieSummary" class="muted">未填写 Cookie</p>
+            <div class="login-row">
+              <div class="login-state">
+                <strong>微博 Cookie</strong>
+                <span id="cookieStateBadge" class="mini-badge">未验证</span>
+                <span id="cookieSummary" class="muted" aria-live="polite">未填写</span>
               </div>
-              <span id="cookieStateBadge" class="mini-badge">未验证</span>
+              <div class="login-actions">
+                <button id="edgeDebugBtn" type="button" class="secondary small-button">打开调试浏览器</button>
+                <button id="autoCookieBtn" type="button" class="secondary small-button">读取 Cookie</button>
+              </div>
             </div>
-            <div id="cookieEditor" class="cookie-editor hidden">
-              <label class="field wide">
-                <span>Cookie 内容</span>
-                <textarea id="cookie" rows="5" spellcheck="false"></textarea>
-              </label>
-            </div>
-            <div class="cookie-quick-actions">
-              <button id="cookieExpandBtn" type="button" class="secondary">展开编辑</button>
-              <button id="cookieCollapseBtn" type="button" class="secondary hidden">收起</button>
-              <button id="checkCookieBtn" type="button" class="secondary">测试 Cookie</button>
-              <button id="clearCookieBtn" type="button" class="secondary danger-button">清空 Cookie</button>
-            </div>
-
-            <div class="cookie-methods">
-              <section class="cookie-method-card recommended auto-cookie-card">
-                <div>
-                  <div class="cookie-method-header">
-                    <span class="cookie-action-label">推荐方式</span>
-                    <div class="cookie-browser-switch" aria-label="选择调试浏览器">
-                      <button id="cookieBrowserEdgeBtn" type="button" class="browser-choice active" aria-pressed="true">Edge</button>
-                      <button id="cookieBrowserChromeBtn" type="button" class="browser-choice" aria-pressed="false">Chrome</button>
-                    </div>
-                  </div>
-                  <h4>调试浏览器自动读取</h4>
-                  <p>先打开所选调试浏览器并登录微博，再自动读取当前登录态。</p>
+            <div id="loginOptions" class="login-options hidden">
+              <div class="login-row">
+                <span class="muted">调试浏览器</span>
+                <div class="cookie-browser-switch" aria-label="选择调试浏览器">
+                  <button id="cookieBrowserEdgeBtn" type="button" class="browser-choice active" aria-pressed="true">Edge</button>
+                  <button id="cookieBrowserChromeBtn" type="button" class="browser-choice" aria-pressed="false">Chrome</button>
                 </div>
-                <div class="cookie-action-buttons">
-                  <button id="edgeDebugBtn" type="button" class="secondary">打开调试浏览器</button>
-                  <button id="autoCookieBtn" type="button" class="secondary">自动读取 Cookie</button>
-                  <button id="clearCdpCacheBtn" type="button" class="secondary danger-button">清除 CDP 缓存</button>
-                </div>
-              </section>
-              <section class="cookie-method-card">
-                <div>
-                  <span class="cookie-action-label">备用方式</span>
-                  <h4>从剪贴板或粘贴内容导入</h4>
-                  <p>适合复制请求头、Cookie 字符串或 cURL 片段后手动识别。</p>
-                </div>
-                <div class="cookie-action-buttons">
-                  <button id="clipboardBtn" type="button" class="secondary">读取剪贴板</button>
-                  <button id="extractCookieBtn" type="button" class="secondary">识别粘贴内容</button>
-                </div>
-              </section>
+              </div>
+              <div class="cookie-quick-actions">
+                <button id="cookieExpandBtn" type="button" class="secondary">手动编辑</button>
+                <button id="cookieCollapseBtn" type="button" class="secondary hidden">收起编辑</button>
+                <button id="clipboardBtn" type="button" class="secondary">读取剪贴板</button>
+                <button id="extractCookieBtn" type="button" class="secondary">识别粘贴内容</button>
+                <button id="checkCookieBtn" type="button" class="secondary">测试 Cookie</button>
+                <button id="clearCdpCacheBtn" type="button" class="secondary danger-button">清除 CDP 缓存</button>
+                <button id="clearCookieBtn" type="button" class="secondary danger-button">清空 Cookie</button>
+              </div>
+              <div id="cookieEditor" class="cookie-editor hidden">
+                <label class="field">
+                  <span>Cookie 内容</span>
+                  <textarea id="cookie" rows="4" spellcheck="false" autocomplete="off"></textarea>
+                </label>
+              </div>
             </div>
           </section>
 
@@ -215,7 +203,72 @@
             <div id="preflightList" class="check-list"></div>
           </div>
 
-          <div class="grid two">
+          <div id="periodFields" class="grid two publication-fields">
+            <div class="field">
+              <div class="field-heading">
+                <label for="reportMode">刊物类型</label>
+                <button id="periodInfoBtn" class="info-button" type="button" aria-haspopup="dialog"
+                        aria-controls="periodDialog" aria-label="查看当前刊物说明">刊物说明</button>
+              </div>
+              <select id="reportMode">
+                <option value="weekly">周报</option>
+                <option value="monthly">月刊</option>
+                <option value="activity">2026 暑期活动</option>
+                <option value="birthday">生贺特辑</option>
+              </select>
+            </div>
+            <label id="reportMonthField" class="field hidden">
+              <span>选择月份</span>
+              <input id="reportMonth" type="month" />
+            </label>
+            <label id="birthdayActionField" class="field hidden">
+              <span>制作步骤</span>
+              <select id="birthdayAction">
+                <option value="collect">采集候选</option>
+                <option value="export">审核与导出</option>
+              </select>
+            </label>
+          </div>
+          <dialog id="periodDialog" class="publication-dialog" aria-labelledby="periodTitle">
+            <div class="section-title compact">
+              <h2 id="periodTitle">刊物说明</h2>
+              <button type="button" id="periodCloseBtn" class="secondary small-button">关闭</button>
+            </div>
+            <div id="periodHint"></div>
+          </dialog>
+          <div id="activityOptions" class="special-options hidden">
+            <label class="field"><span>补充帖子链接（可选）</span>
+              <textarea id="activityExtraUrls" rows="2" placeholder="每行一个帖子链接"></textarea></label>
+            <label><input id="activityForceRefresh" type="checkbox"> 重新获取全部数据</label>
+          </div>
+          <div id="birthdayOptions" class="special-options hidden">
+            <div id="birthdayCollect" class="birthday-collect">
+              <label class="field">
+                <span>生贺年份</span>
+                <input id="birthdayYear" type="number" value="2026" min="2000" max="9999" step="1">
+              </label>
+              <label><input type="checkbox" id="birthdayStrict"> 仅明确生日关键词</label>
+              <label><input type="checkbox" id="birthdayRefresh"> 刷新评论</label>
+            </div>
+            <div id="birthdayPublish" class="hidden">
+              <div class="package-picker">
+                <label class="field"><span>生贺候选包</span>
+                  <select id="birthdayPackage" aria-label="生贺候选包"></select>
+                </label>
+                <button type="button" id="birthdayReviewBtn" class="secondary" disabled>打开审核页</button>
+                <button type="button" id="birthdayReloadBtn" class="secondary">刷新</button>
+              </div>
+              <div class="birthday-collect">
+                <label class="field">
+                  <span>审核页下载的入选清单 selection.json</span>
+                  <input id="birthdaySelection" type="file" accept=".json,application/json">
+                </label>
+                <label><input id="birthdayHtmlOnly" type="checkbox"> 仅生成 HTML 预览</label>
+              </div>
+            </div>
+          </div>
+
+          <div id="weeklyWindowFields" class="grid two">
             <label class="field">
               <span>开始时间</span>
               <input id="windowStart" type="datetime-local" />
@@ -233,7 +286,7 @@
             </div>
             <div class="grid three">
             <label class="field">
-              <span>最大页数</span>
+              <span>最大页数（仅周报）</span>
               <input id="maxPages" type="number" min="1" step="1" />
             </label>
             <label class="field">
@@ -245,11 +298,11 @@
               <input id="pauseSeconds" type="number" min="0" step="0.1" />
             </label>
             </div>
-            <div class="section-title compact advanced-title">
+            <div id="weightHeading" class="section-title compact advanced-title">
               <h2>评分权重</h2>
               <span class="muted">调整各指标在评分中的比重</span>
             </div>
-            <div class="grid four">
+            <div id="weightFields" class="grid four">
             <label class="field">
               <span>点赞权重</span>
               <input id="likesWeight" type="number" min="0" step="0.05" />
@@ -269,7 +322,20 @@
             </div>
           </div>
 
-          <label class="field wide">
+          <details id="reportFormats" class="report-formats">
+            <summary>导出格式 <span class="muted" id="formatCount">全部 7 种</span></summary>
+            <div class="export-type-row" aria-label="本次导出格式">
+              <label><input type="checkbox" name="reportType" value="markdown" checked /> Markdown</label>
+              <label><input type="checkbox" name="reportType" value="docx" checked /> DOCX</label>
+              <label><input type="checkbox" name="reportType" value="excel" checked /> XLSX</label>
+              <label><input type="checkbox" name="reportType" value="csv" checked /> CSV</label>
+              <label><input type="checkbox" name="reportType" value="summary" checked /> Summary</label>
+              <label><input type="checkbox" name="reportType" value="weibo_body" checked /> 微博正文</label>
+              <label><input type="checkbox" name="reportType" value="long_images" checked /> 长图 JPG</label>
+            </div>
+            <small class="muted">配图、缓存、清单和 ZIP 始终保留。历史任务可追加其他格式。</small>
+          </details>
+          <label id="outputField" class="field wide">
             <span>导出目录</span>
             <input id="outputDir" type="text" autocomplete="off" />
           </label>
@@ -306,7 +372,7 @@
             <button id="openResultDirBtn" type="button" class="secondary hidden">打开所在位置</button>
           </div>
           <div id="resultList" class="result-list"></div>
-          <div class="cache-tools" aria-label="缓存与重新生成">
+          <div id="cacheTools" class="cache-tools" aria-label="缓存与重新生成">
             <div class="field full">
               <label for="reexportRunDir">运行目录</label>
               <input id="reexportRunDir" type="text" placeholder="output/20260508_210000" autocomplete="off" />
@@ -371,7 +437,10 @@
             <button id="cancelSelectBtn" type="button" class="secondary">取消</button>
           </div>
         </div>
-        <div class="candidate-filterbar">
+        <div id="reviewQuality" class="review-quality" hidden></div>
+        <div id="commentTabs" class="review-tabs" aria-label="筛选类别"></div>
+        <input id="commentSearch" class="review-search" type="search" placeholder="搜索评论者昵称或 UID" aria-label="搜索评论者" hidden>
+        <div id="candidateFilterbar" class="candidate-filterbar">
           <select id="candidateFilter" aria-label="候选筛选">
             <option value="all">全部</option>
             <option value="selected">已选</option>
@@ -449,11 +518,10 @@
     </div>
 
     <div id="helpOverlay" class="help-overlay" aria-hidden="true">
-      <section id="helpDialog" class="help-dialog" role="dialog" aria-modal="true" aria-labelledby="helpTitle">
+      <aside id="helpDialog" class="help-dialog" role="complementary" aria-labelledby="helpTitle">
         <div id="helpDragHandle" class="side-toolbar help-toolbar">
           <div class="help-heading">
             <h2 id="helpTitle">使用说明</h2>
-            <p id="helpPath" class="muted"></p>
           </div>
           <div class="help-actions">
             <label class="help-autoshow-toggle" for="helpSuppressAutoPopup">
@@ -464,7 +532,7 @@
           </div>
         </div>
         <article id="helpContent" class="markdown-body help-content"></article>
-      </section>
+      </aside>
     </div>
 
     <div id="historyDetailOverlay" class="history-detail-overlay" aria-hidden="true">
@@ -502,6 +570,7 @@
     <script src="/js/config.js" defer></script>
     <script src="/js/presets.js" defer></script>
     <script src="/js/topic_preview.js" defer></script>
+    <script src="/js/publication.js" defer></script>
     <script src="/js/form.js" defer></script>
     <script src="/js/theme.js" defer></script>
     <script src="/js/particles.js" defer></script>
@@ -509,6 +578,7 @@
     <script src="/js/preflight.js" defer></script>
     <script src="/js/progress.js" defer></script>
     <script src="/js/logs.js" defer></script>
+    <script src="/js/comment_review.js" defer></script>
     <script src="/js/candidates.js" defer></script>
     <script src="/vendor/markdown-it.min.js" defer></script>
     <script src="/js/preview.js" defer></script>

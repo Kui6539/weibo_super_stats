@@ -59,9 +59,9 @@ scripts\smoke_test.bat
 - 纯函数优先放到 `modules/` 或 `export/`。
 - 导出器不得访问网络。
 - 离线重新生成报告不得触发抓取、评论请求或图片下载。
-- 新任务缓存默认写入项目根目录 `cache/<run_id>/`；旧版 `output/<run_id>/cache/` 仅作为兼容读取路径。
-- 取消或失败任务会自动清理未完成的 output 运行目录和对应根缓存；清理逻辑必须限制在安全根目录和时间戳运行目录内。
-- 微博表情资源默认写入项目根目录 `assets/weibo_emoticons/`；如需隔离可设置 `WEIBO_STATS_EMOTICON_DIR`。
+- 时间戳任务缓存默认写入项目根目录 `cache/<run_id>/`。通过 `CacheStore` 定位旧版和解压包内部的 `cache/`。
+- 取消或失败后保留已写入的检查点和诊断。仅允许自动清理输出根下无可恢复数据的时间戳目录和确认归属的任务缓存。
+- 微博表情优先读取 `assets/weibo_emoticons/`，可用 `WEIBO_STATS_EMOTICON_DIR` 指定资源目录。在线补充文件写到 `cache/weibo_emoticons/`。
 - 候选缩略图写入 `cache/<run_id>/candidate_thumbnails/`，只服务人工筛选 UI，不应写入最终 output。
 
 ## 新增导出器

@@ -3,10 +3,33 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+import json
+
+REPORT_THEMES = frozenset({"classic", "warm", "warm_legacy", "editorial", "sunny"})
+DEFAULT_THEME = "sunny"
+
+
+def set_default_theme(theme: str) -> str:
+    from core.cache import _atomic_write_json
+
+    if not isinstance(theme, str) or theme not in REPORT_THEMES:
+        raise ValueError("请选择支持的长图样式。")
+    _atomic_write_json(Path(__file__).with_name("theme.json"), {"theme": theme})
+    return theme
+
+
+def default_theme() -> str:
+    try:
+        value = json.loads(Path(__file__).with_name("theme.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return DEFAULT_THEME
+    theme = str(value.get("theme") or "").strip().lower() if isinstance(value, dict) else ""
+    return theme if theme in REPORT_THEMES else DEFAULT_THEME
 
 
 @dataclass
 class ImageReportConfig:
+    theme: str = field(default_factory=default_theme)
     title: str = ""
     issue: str = ""
     date_range: str = ""
@@ -17,7 +40,7 @@ class ImageReportConfig:
     max_posts_per_page: int = 5
     render_jpg: bool = True
     render_weibo_emoticons: bool = True
-    download_all_emoticons: bool = True
+    download_all_emoticons: bool = False
     font_path: str = ""
     browser_channel: str = "msedge"
 
@@ -31,6 +54,7 @@ class ImageReportConfig:
             "date_range",
             "font_path",
             "browser_channel",
+            "theme",
         ):
             if key in raw:
                 setattr(cfg, key, str(raw.get(key) or "").strip())
@@ -48,6 +72,8 @@ class ImageReportConfig:
         cfg.jpg_quality = max(60, min(cfg.jpg_quality, 95))
         cfg.max_pages = max(1, min(cfg.max_pages, 9))
         cfg.max_posts_per_page = max(1, min(cfg.max_posts_per_page, 5))
+        if cfg.theme not in REPORT_THEMES:
+            cfg.theme = default_theme()
         return cfg
 
 
@@ -84,6 +110,7 @@ class PostBlock:
     images: list[ImageAsset] = field(default_factory=list)
     comments: list[CommentBlock] = field(default_factory=list)
     estimated_height: int = 0
+    birthday_special: bool = False
 
 
 @dataclass
@@ -111,6 +138,7 @@ class ImageReportResult:
     metadata: Path
     warnings: list[str]
     page_count: int
+    zip_path: Path | None = None
 
 
 def _as_bool(value: Any) -> bool:

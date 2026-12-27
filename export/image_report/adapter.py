@@ -8,39 +8,35 @@ from export.context import ExportContext
 from export.image_report.models import CommentBlock, ImageAsset, ImageReportConfig, ImageReportData, PostBlock
 from export.report_helpers import clean_image_report_text, format_posts_date_range, iter_report_comments, split_multi_values
 from modules.text_cleaning import normalize_weibo_text
-from modules.topic import build_report_title, normalize_report_title
-
-ISSUE_ONE_SATURDAY = datetime(2026, 4, 25)
+from modules.topic import calculate_weekly_issue, publication_title, weekly_issue_from_config
 
 
 def build_image_report_data(ctx: ExportContext, config: ImageReportConfig | None = None) -> ImageReportData:
     cfg = config or ImageReportConfig()
     run_config = ctx.config if isinstance(ctx.config, dict) else {}
-    title = cfg.title or _title_from_config(run_config)
-    issue = cfg.issue or str(run_config.get("issue") or run_config.get("week_issue") or "").strip()
-    if not issue:
+    report_mode = str(run_config.get("report_mode") or "weekly").strip().lower()
+    title = cfg.title or publication_title(run_config, image_title=True)
+    issue = cfg.issue or weekly_issue_from_config(run_config)
+    if report_mode == "monthly" and not issue:
+        issue = _monthly_label(run_config)
+    elif report_mode == "birthday" and not issue:
+        issue = "生贺特辑"
+    elif report_mode == "weekly" and not issue:
         issue = str(calculate_weekly_issue(_issue_reference_date(run_config)))
     date_range = cfg.date_range or _date_range_from_config(run_config) or _format_posts_range(ctx.selected_posts)
     posts = [_build_post(ctx.run_dir, post, index) for index, post in enumerate(ctx.selected_posts, start=1)]
     return ImageReportData(title=title, issue=issue, date_range=date_range, posts=posts)
 
 
-def _title_from_config(config: dict[str, Any]) -> str:
-    explicit = normalize_report_title(str(config.get("image_report_title") or config.get("report_title") or ""))
-    if explicit:
-        return explicit
-    return build_report_title(config.get("super_topic_name"), config.get("super_topic"))
-
-
 def _build_post(run_dir: Path, post: dict[str, Any], rank: int) -> PostBlock:
     top_comments = post.get("top_comments_data") if isinstance(post.get("top_comments_data"), list) else []
     comments: list[CommentBlock] = []
-    for index, item in enumerate(iter_report_comments(post)):
+    for index, item in enumerate(top_comments if post.get("birthday_special") else iter_report_comments(post)):
         raw = top_comments[index] if index < len(top_comments) and isinstance(top_comments[index], dict) else {}
         comments.append(
             CommentBlock(
                 user_name=normalize_weibo_text(str(item.get("user_name") or raw.get("user_name") or "")),
-                text=clean_image_report_text(str(item.get("text") or "")),
+                text=clean_image_report_text(str(item.get("text") or ""), post_body=False),
                 like_counts=_to_int(raw.get("like_counts") or raw.get("likes") or raw.get("like_count")),
                 images=_image_assets(
                     run_dir,
@@ -60,6 +56,7 @@ def _build_post(run_dir: Path, post: dict[str, Any], rank: int) -> PostBlock:
 
     return PostBlock(
         rank=rank,
+        birthday_special=bool(post.get("birthday_special")),
         post_id=str(post.get("post_id") or ""),
         author=normalize_weibo_text(str(post.get("user_name") or "未知作者")),
         publish_time=normalize_weibo_text(str(post.get("publish_time") or "")),
@@ -112,15 +109,17 @@ def _date_range_from_config(config: dict[str, Any]) -> str:
     end = _parse_date(config.get("window_end"))
     if not start or not end:
         return ""
-    return f"{start.strftime('%Y.%m.%d')} - {end.strftime('%Y.%m.%d')}"
+    display_end = end - timedelta(days=1) if str(config.get("report_mode") or "") in {"monthly", "activity"} else end
+    return f"{start.strftime('%Y.%m.%d')} - {display_end.strftime('%Y.%m.%d')}"
 
 
-def calculate_weekly_issue(reference: datetime | None = None) -> int:
-    """Issue 1 is anchored to Saturday 2026-04-25; weekdays count toward the upcoming Saturday."""
-    ref = reference or datetime.now()
-    target_saturday = ref + timedelta(days=(5 - ref.weekday()) % 7)
-    weeks = (target_saturday.date() - ISSUE_ONE_SATURDAY.date()).days // 7
-    return max(1, weeks + 1)
+def _monthly_label(config: dict[str, Any]) -> str:
+    month = str(config.get("report_month") or "").strip()
+    try:
+        parsed = datetime.strptime(month, "%Y-%m")
+    except ValueError:
+        parsed = _parse_date(config.get("window_start"))
+    return f"{parsed.year}年{parsed.month}月" if parsed else ""
 
 
 def _issue_reference_date(config: dict[str, Any]) -> datetime | None:

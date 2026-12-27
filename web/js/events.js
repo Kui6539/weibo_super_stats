@@ -20,10 +20,43 @@ window.WeiboEvents = {
     configController,
   }) {
     controls.help.addEventListener("click", () => helpController.load());
+    const presetToggle = document.getElementById("presetToggleBtn");
+    const presetPanel = document.getElementById("presetPanel");
+    presetToggle.addEventListener("click", () => {
+      const expanded = !presetPanel.classList.toggle("hidden");
+      presetToggle.setAttribute("aria-expanded", String(expanded));
+    });
+    document.getElementById("periodInfoBtn").addEventListener("click", formController.showPeriodInfo);
+    document.getElementById("birthdayAction").addEventListener("change", () => {
+      formController.syncPeriodMode();
+      preflightController.resetInline();
+    });
+    for (const id of ["birthdayYear", "birthdayStrict", "birthdayRefresh"]) {
+      document.getElementById(id).addEventListener("change", () => {
+        preflightController.resetInline();
+        if (id !== "birthdayRefresh") configController.scheduleSave();
+      });
+    }
+    document.getElementById("reportFormats")?.addEventListener("change", () => {
+      formController.applyFormats();
+      configController.scheduleSave();
+    });
     controls.start.addEventListener("click", () => taskController.startJob());
     controls.cancelJob.addEventListener("click", () => taskController.cancelJob());
     controls.advancedMode.addEventListener("change", () => {
+      if (!controls.advancedMode.checked) cookieController.collapseEditor();
       formController.setAdvancedMode(controls.advancedMode.checked);
+      configController.scheduleSave();
+    });
+    fields.reportMode.addEventListener("change", () => {
+      formController.syncPeriodMode();
+      topicPreviewController.scheduleRefresh(0);
+      preflightController.resetInline();
+      configController.scheduleSave();
+    });
+    fields.reportMonth.addEventListener("input", () => {
+      formController.syncPeriodMode();
+      preflightController.resetInline();
       configController.scheduleSave();
     });
 
@@ -95,6 +128,7 @@ window.WeiboEvents = {
       if (!dropdown) return;
       const shouldOpen = typeof force === "boolean" ? force : !dropdown.classList.contains("open");
       dropdown.classList.toggle("open", shouldOpen);
+      if (shouldOpen) outputCleanupController.loadSummary();
       dropdown.setAttribute("aria-hidden", shouldOpen ? "false" : "true");
       controls.cleanupToggle?.setAttribute("aria-expanded", shouldOpen ? "true" : "false");
       if (ui.historyBackdrop) {
@@ -147,6 +181,11 @@ window.WeiboEvents = {
     async function cyclePreviewMode() {
       const mode = currentPreviewMode();
       if (mode === "off") {
+        if (!cacheController.hasMarkdown() && imagePreviewController?.hasPages()) {
+          imagePreviewController.show();
+          updatePreviewButton("pic");
+          return;
+        }
         await previewController.load();
         updatePreviewButton("md");
         return;
@@ -227,10 +266,10 @@ window.WeiboEvents = {
       }
     });
 
+    ui.helpDragHandle?.addEventListener("pointerdown", (event) => helpController.startDrag(event));
     ui.helpClose.addEventListener("click", () => helpController.close());
     ui.helpSuppressAutoPopup?.addEventListener("change", () => helpController.handleSuppressChange());
     ui.helpOverlay.addEventListener("click", (event) => helpController.handleOverlayClick(event));
-    ui.helpDragHandle.addEventListener("pointerdown", (event) => helpController.startDrag(event));
 
     window.addEventListener("keydown", (event) => {
       helpController.handleEscape(event);
