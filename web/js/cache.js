@@ -10,6 +10,7 @@ window.WeiboCache = {
     showToast,
     appendClientLog,
     previewController,
+    publication,
   }) {
     let autoPreviewResultKey = "";
     let lastCacheStatusKey = "";
@@ -36,11 +37,15 @@ window.WeiboCache = {
       ui.resultPanel.classList.remove("hidden");
       ui.monitorPanel.classList.add("collapsed");
       controls.preview.classList.remove("hidden");
-      controls.preview.disabled = false;
+      controls.preview.disabled = !result.md;
+      controls.preview.classList.toggle("hidden", !result.md);
       controls.openResultDir.classList.remove("hidden");
       controls.openResultDir.disabled = false;
       renderResultList(result);
       if (result.run_dir) currentRunDir = result.run_dir;
+      const birthday = result.report_mode === "birthday";
+      document.getElementById("cacheTools").classList.toggle("hidden", birthday);
+      if (birthday) return;
       if (ui.reexportRunDir && result.run_dir && ui.reexportRunDir.value !== result.run_dir) {
         ui.reexportRunDir.value = result.run_dir;
       }
@@ -64,23 +69,60 @@ window.WeiboCache = {
       const files = manifest.files || {};
       const warnings = result.warnings || manifest.warnings || [];
       const failedImageCount = Number(result.failed_image_count || manifest.failed_image_count || 0);
-      const rows = [
+      const activity = result.activity_coverage || manifest.activity_coverage;
+      const q = manifest.integrity;
+      const stages = { init: "初始化", crawl: "采集", hydrate: "正文", score: "评论与评分", selection: "人工确认", images: "配图", export: "导出" };
+      if (result.report_mode === "birthday") stages.score = "生贺评论";
+      const timing = Object.entries(result.stage_seconds || manifest.stage_seconds || {})
+        .map(([key, time]) => `${stages[key] || key} ${Number(time).toFixed(1)} 秒`).join(" · ");
+      const primaryRows = [
+        result.birthday_review ? resultInfoRow("生贺候选", "共 " + result.total_posts + " 帖 · " + result.candidate_count + " 条候选") : "",
+        resultFileRow("生贺审核页", normalizeFileItem(null, "生贺审核页", result.birthday_review, "birthday_review")),
+        result.report_mode === "birthday" && result.selected_count ? resultInfoRow("生贺特辑", "入选 " + result.selected_count + " 条") : "",
         resultInfoRow("导出目录", result.run_dir || manifest.run_dir, true),
+        resultFileRow("ZIP 压缩包", normalizeFileItem(result.zip_path, "ZIP 压缩包")),
+        q ? resultInfoRow("数据核对", `总帖 ${q.total} · 合格 ${manifest.eligible_count ?? "未知"} · 候选 ${manifest.candidate_count} · 入选 ${manifest.selected_count} · 正文待核 ${q.text_partial} · 评论 ${q.captured}/${q.declared}（${q.comment_partial} 帖不全，${q.comment_missing} 帖未取得） · 配图已存 ${q.image_saved ?? "未知"}，失败 ${q.image_failed ?? "未知"}`, false, (q.comment_missing || q.comment_partial || q.image_failed || q.text_partial) ? "warning" : "") : "",
+        timing ? resultInfoRow(result.stage_seconds ? "阶段用时" : "原任务用时（打包前）", timing, false) : "",
+        activity ? resultInfoRow("活动采集状态", `参赛帖 ${activity.entry_count ?? "未知"} · 评论范围 ${activity.comment_scope_post_count ?? "未知"} 帖 · 实抓 ${activity.captured_comment_count ?? "未知"} 评论 · 待补抓 ${activity.partial_comment_posts ?? "未知"} 帖 · 缺口 ${activity.missing_comment_count ?? "未知"} 评论`, false, activity.status === "needs_review" ? "warning" : "") : "",
+        resultFileRow("活动总览与离线复核页面", normalizeFileItem(files.activity_html, "活动总览与离线复核页面", result.activity_html, "open_activity")),
         resultFileRow("Markdown 文件", normalizeFileItem(files.markdown, "Markdown", result.md, "preview_markdown")),
         ...arrayFileRows("DOCX 文件", files.docx || result.docx),
         resultFileRow("总 DOCX", normalizeFileItem(files.docx_sum, "总 DOCX", result.docx_sum)),
         resultFileRow("XLSX 文件", normalizeFileItem(files.xlsx || files.excel, "XLSX", result.xlsx)),
         resultFileRow("CSV 文件", normalizeFileItem(files.csv, "CSV", result.csv)),
-        resultFileRow("summary txt 文件", normalizeFileItem(files.summary, "summary txt", result.summary)),
         resultFileRow("微博正文 txt", normalizeFileItem(files.weibo_body, "微博正文 txt", result.weibo_body)),
         resultFileRow("长图预览 HTML", normalizeFileItem(files.image_report_preview, "长图预览 HTML", result.image_report_preview)),
         ...arrayFileRows("长图 JPG", files.image_report_pages || result.image_report_pages),
+      ].filter(Boolean);
+      const auxiliaryRows = [
+        resultFileRow("全超话评论覆盖核对 CSV", normalizeFileItem(files.activity_scope_csv, "评论覆盖核对", result.activity_scope_csv)),
+        resultFileRow("活动抓取核对 JSON", normalizeFileItem(files.activity_audit, "抓取核对", result.activity_audit)),
+        resultFileRow("活动总览与人工复核 XLSX", normalizeFileItem(files.activity_review, "活动总览与人工复核 XLSX", result.activity_review)),
+        resultFileRow("二创区作品榜 CSV", normalizeFileItem(files.activity_fanwork_csv, "二创区作品榜 CSV", result.activity_fanwork_csv)),
+        resultFileRow("非二创区作品榜 CSV", normalizeFileItem(files.activity_nonfanwork_csv, "非二创区作品榜 CSV", result.activity_nonfanwork_csv)),
+        resultFileRow("评论数量榜 CSV", normalizeFileItem(files.activity_commenter_csv, "评论数量榜 CSV", result.activity_commenter_csv)),
+        resultFileRow("活动参赛帖 CSV", normalizeFileItem(files.activity_posts_csv, "活动参赛帖 CSV", result.activity_posts_csv)),
+        resultFileRow("活动全部评论 CSV", normalizeFileItem(files.activity_comments_csv, "活动全部评论 CSV", result.activity_comments_csv)),
+        resultFileRow("活动完整数据 JSON", normalizeFileItem(files.activity_data_json, "活动完整数据 JSON", result.activity_data_json)),
+        resultFileRow("summary txt 文件", normalizeFileItem(files.summary, "summary txt", result.summary)),
         resultFileRow("长图 metadata", normalizeFileItem(files.image_report_metadata, "长图 metadata", result.image_report_metadata)),
         resultFileRow("images 图片目录", normalizeFileItem(files.images || files.images_dir, "images 图片目录", result.image_dir, "open_result_dir")),
+      ].filter(Boolean);
+      const rows = [
+        ...primaryRows,
+        auxiliaryRows.length ? resultDetailsSection(auxiliaryRows) : "",
         failedImageCount ? resultInfoRow("失败图片数量", `${failedImageCount} 张`, false) : "",
         ...warnings.map((warning) => resultInfoRow("警告", warning, false, "warning")),
       ].filter(Boolean);
       ui.resultList.innerHTML = rows.join("");
+    }
+
+    function resultDetailsSection(rows) {
+      return `
+    <details class="result-details">
+      <summary>查看辅助文件（${rows.length}）</summary>
+      <div class="result-details-list">${rows.join("")}</div>
+    </details>`;
     }
 
     function arrayFileRows(label, value) {
@@ -116,7 +158,11 @@ window.WeiboCache = {
           ? `<button type="button" class="secondary small-button" data-preview-md="1">预览 Markdown</button>`
           : "";
       const openButton =
-        action === "open_result_dir"
+        action === "birthday_review"
+          ? '<button type="button" class="secondary small-button" data-birthday-review>打开审核页</button><button type="button" class="secondary small-button" data-birthday-publish>按清单导出</button>'
+          : action === "open_activity"
+          ? `<button type="button" class="secondary small-button" data-open-activity="1">打开活动复核页面</button>`
+          : action === "open_result_dir"
           ? `<button type="button" class="secondary small-button" data-open-result="1">打开导出目录</button>`
           : "";
       return `
@@ -160,6 +206,16 @@ window.WeiboCache = {
       }
       if (event.target.closest("[data-open-result]")) {
         openResultDir();
+      }
+      if (event.target.closest("[data-birthday-review]")) return publication.openReview(currentRunDir);
+      if (event.target.closest("[data-birthday-publish]")) {
+        publication.usePackage(currentRunDir);
+        document.getElementById("birthdayPublish").scrollIntoView({ block: "center" });
+        return;
+      }
+      if (event.target.closest("[data-open-activity]")) {
+        api("/api/activity/open-review", {method: "POST", body: JSON.stringify({run_dir: currentRunDir || ui.reexportRunDir?.value})})
+          .catch(err => appendClientLog(err.message));
       }
     }
 
@@ -213,6 +269,7 @@ window.WeiboCache = {
         showToast("请先填写运行目录。", "warning");
         return;
       }
+      if (!selectedReexportTypes().length) return showToast("请至少选择一种重新生成格式。", "warning");
       setBusy(controls.reexport, true, "正在生成");
       try {
         const response = await api("/api/reexport", {

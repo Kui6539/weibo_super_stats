@@ -4,6 +4,7 @@ window.WeiboTask = {
     api,
     setBusy,
     readForm,
+    publication,
     saveConfigNow,
     renderPreflightInline,
     showPreflightModal,
@@ -40,20 +41,25 @@ window.WeiboTask = {
         pollTimer = null;
       }
       if (lastJobActive && !active) {
-        historyController?.load();
-        outputCleanupController?.loadSummary();
+        if (job?.report_mode !== "birthday") historyController?.load();
+        if (document.getElementById("cleanupDropdown")?.classList.contains("open")) outputCleanupController?.loadSummary();
       }
       lastJobActive = active;
     }
 
     async function refreshStatus() {
+      const previous = currentRenderedJob;
       try {
-        const data = await api("/api/status");
+        const query = previous?.revision ? "?since=" + encodeURIComponent(previous.revision) : "";
+        const data = await api("/api/status" + query);
+        // A newer start, selection or cancel response takes precedence over an old poll.
+        if (currentRenderedJob !== previous) return;
         pollFailures = 0;
         const job = data.data?.job ?? data.job;
-        renderJob(job);
-        scheduleNextPoll(job);
+        if (!job?.unchanged) renderJob(job);
+        scheduleNextPoll(currentRenderedJob);
       } catch (err) {
+        if (currentRenderedJob !== previous) return;
         pollFailures += 1;
         appendClientLog(`状态刷新失败：${err.message}`);
         scheduleNextPoll(currentRenderedJob);
@@ -86,10 +92,24 @@ window.WeiboTask = {
     }
 
     async function startJob() {
+      if (publication.isExport()) {
+        try {
+          const payload = await publication.exportPayload();
+          await startJobAfterPreflight(payload, "/api/birthday/export");
+        } catch (err) {
+          showToast(err.message, "warning");
+        }
+        return;
+      }
       setBusy(controls.start, true, "正在检查");
       try {
-        await saveConfigNow();
         const payload = readForm();
+        if (["weekly", "monthly"].includes(payload.report_mode) && !payload.report_exports.length) {
+          document.getElementById("reportFormats").open = true;
+          showToast("请至少选择一种导出格式。", "warning");
+          return;
+        }
+        await saveConfigNow();
         const response = await api("/api/preflight", {
           method: "POST",
           body: JSON.stringify(payload),
@@ -116,10 +136,10 @@ window.WeiboTask = {
       }
     }
 
-    async function startJobAfterPreflight(payload = readForm()) {
+    async function startJobAfterPreflight(payload = readForm(), endpoint = "/api/start") {
       setBusy(controls.start, true, "正在启动");
       try {
-        const data = await api("/api/start", {
+        const data = await api(endpoint, {
           method: "POST",
           body: JSON.stringify(payload),
         });
@@ -128,7 +148,6 @@ window.WeiboTask = {
         cacheController.resetPreviewCache();
         previewController.reset();
         renderJob(job);
-        startPolling();
       } catch (err) {
         appendClientLog(err.message);
       } finally {
@@ -146,7 +165,7 @@ window.WeiboTask = {
       try {
         const data = await api("/api/select", {
           method: "POST",
-          body: JSON.stringify({ indexes: candidatesController.selectedIndexes() }),
+          body: JSON.stringify({ indexes: candidatesController.selectedIndexes(), comment_selection: candidatesController.commentSelection() }),
         });
         renderJob(data.data?.job ?? data.job);
         startPolling();

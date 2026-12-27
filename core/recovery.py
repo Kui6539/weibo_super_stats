@@ -1,6 +1,28 @@
 from __future__ import annotations
 
+import re
+import traceback
+from datetime import datetime
+from pathlib import Path
 from typing import Any
+
+
+def failure_diagnostic(error: Exception, stage: str) -> dict[str, Any]:
+    """Keep code locations and numeric statuses without saving request or user data."""
+    locations = [
+        {"file": Path(frame.f_code.co_filename).name, "function": frame.f_code.co_name, "line": line}
+        for frame, line in traceback.walk_tb(error.__traceback__)
+    ]
+    status = re.search(r"\bHTTP\s+([1-5]\d{2})\b", str(error))
+    return {
+        "failed_at": datetime.now().isoformat(timespec="seconds"),
+        "stage": stage,
+        "type": type(error).__name__,
+        "category": classify_error(f"{type(error).__name__}: {error}"),
+        "http_status": int(status.group(1)) if status else None,
+        "weibo_status": -100 if "ok=-100" in str(error) else None,
+        "locations": locations[-6:],
+    }
 
 
 def classify_error(error: Any) -> str:
@@ -10,7 +32,7 @@ def classify_error(error: Any) -> str:
         return "cookie"
     if "访客" in text or "visitor" in lowered or "sina visitor" in lowered:
         return "visitor"
-    if "timeout" in lowered or "超时" in text or "频率" in text or "rate" in lowered:
+    if "timeout" in lowered or "超时" in text or "频率" in text or "rate" in lowered or "HTTP 414" in text:
         return "network"
     if "解析" in text or "parse" in lowered:
         return "parse"

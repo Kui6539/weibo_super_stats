@@ -23,9 +23,14 @@ def export_weekly_report_md(
     title: str = "微博超话周报",
     leaderboards: dict[str, Any] | None = None,
     preselected: bool = False,
+    report_mode: str = "weekly",
 ) -> None:
     all_posts = list(posts)
-    rows = all_posts[:15] if preselected else select_weekly_posts(all_posts, limit=15)
+    mode = str(report_mode or "").strip().lower()
+    monthly = mode == "monthly"
+    period_label = "本次活动" if mode == "activity" else "本月" if monthly else "本周"
+    collection_limit = 30 if monthly else 15
+    rows = all_posts if preselected else select_weekly_posts(all_posts, limit=collection_limit)
     board = leaderboards or build_comment_leaderboards(all_posts, top_n=3)
     md_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -39,7 +44,7 @@ def export_weekly_report_md(
         f"> **统计周期**：{date_range_text}",
         f"> **入选帖子**：{len(rows)} 条",
         "",
-        "## 1. 本周概览",
+        f"## 1. {period_label}概览",
         "",
         "| 指标 | 数值 |",
         "| --- | ---: |",
@@ -53,10 +58,12 @@ def export_weekly_report_md(
         "",
     ]
 
-    lines.extend(_render_count_leaderboard(board.get("comment_count_top3") or []))
+    empty = "本期未收录评论者" if board.get("manually_selected") else "暂无数据"
+    lines.extend(_render_count_leaderboard(board.get("comment_count_top3") or [], empty=empty))
     lines.extend(["", ""])
-    lines.extend(_render_quality_leaderboard(board.get("comment_quality_top3") or []))
-    lines.extend(["", "", "## 3. 本周热帖 Top15", ""])
+    lines.extend(_render_quality_leaderboard(board.get("comment_quality_top3") or [], empty=empty))
+    display_count = len(rows) or collection_limit
+    lines.extend(["", "", f"## 3. {period_label}热帖 Top{display_count}", ""])
 
     if not rows:
         lines.extend(["> 暂无入选帖子。", ""])
@@ -73,14 +80,7 @@ def export_weekly_report_md(
             [
                 f"### No. {index:02d} · @{author}",
                 "",
-                "| 项目 | 数据 |",
-                "| --- | --- |",
-                f"| 发布时间 | {_table_cell(publish_time or '未知')} |",
-                f"| 综合分 | {_table_cell(_format_number(post.get('score'), digits=2, default='-'))} |",
-                f"| 点赞 | {_table_cell(_format_int(post.get('likes')))} |",
-                f"| 评论 | {_table_cell(_format_int(post.get('comments')))} |",
-                f"| 转发 | {_table_cell(_format_int(post.get('reposts')))} |",
-                f"| 原帖 | {_post_link(post_url)} |",
+                _render_post_meta_line(post, publish_time, post_url),
                 "",
                 "#### 正文",
                 "",
@@ -98,7 +98,7 @@ def export_weekly_report_md(
         if comments:
             lines.extend(["#### 热评", ""])
             for comment_index, comment in enumerate(comments, start=1):
-                comment_text = clean_report_text(format_hot_comment_text(comment))
+                comment_text = clean_report_text(format_hot_comment_text(comment), post_body=False)
                 if comment_text:
                     lines.extend([f"{comment_index}. {comment_text}", ""])
                 for image_index, image_path in enumerate(
@@ -126,7 +126,7 @@ def _build_overview(posts: list[dict[str, Any]]) -> dict[str, int]:
     }
 
 
-def _render_count_leaderboard(rows: Iterable[dict[str, Any]]) -> list[str]:
+def _render_count_leaderboard(rows: Iterable[dict[str, Any]], empty: str = "暂无数据") -> list[str]:
     items = list(rows)
     lines = [
         "### 2.1 评论数量榜 Top3",
@@ -135,7 +135,7 @@ def _render_count_leaderboard(rows: Iterable[dict[str, Any]]) -> list[str]:
         "| ---: | --- | ---: | ---: | ---: |",
     ]
     if not items:
-        return lines + ["| - | 暂无数据 | 0 | 0 | 0 |"]
+        return lines + [f"| - | {empty} | 0 | 0 | 0 |"]
     for item in items:
         lines.append(
             "| {rank} | @{user} | {count} | {post_span} | {hot_count} |".format(
@@ -149,7 +149,7 @@ def _render_count_leaderboard(rows: Iterable[dict[str, Any]]) -> list[str]:
     return lines
 
 
-def _render_quality_leaderboard(rows: Iterable[dict[str, Any]]) -> list[str]:
+def _render_quality_leaderboard(rows: Iterable[dict[str, Any]], empty: str = "暂无数据") -> list[str]:
     items = list(rows)
     lines = [
         "### 2.2 评论质量榜 Top3",
@@ -158,7 +158,7 @@ def _render_quality_leaderboard(rows: Iterable[dict[str, Any]]) -> list[str]:
         "| ---: | --- | ---: | ---: | ---: |",
     ]
     if not items:
-        return lines + ["| - | 暂无数据 | 0 | 0 | 0 |"]
+        return lines + [f"| - | {empty} | 0 | 0 | 0 |"]
     for item in items:
         lines.append(
             "| {rank} | @{user} | {likes} | {hot_count} | {quality} |".format(
@@ -185,6 +185,26 @@ def _post_link(url: str) -> str:
         return "无链接"
     escaped = clean.replace(")", "%29").replace(" ", "%20")
     return f"[打开微博]({escaped})"
+
+
+def _render_post_meta_line(post: dict[str, Any], publish_time: str, post_url: str) -> str:
+    """Render compact per-post metadata without repeating a table for every post.
+
+    The Markdown report is primarily read as a posting/editing draft.  The
+    detailed rows remain available in XLSX/CSV; keeping them as one line here
+    avoids a large amount of repeated visual chrome while preserving every
+    value that was previously shown in the per-post table.
+    """
+
+    values = [
+        f"发布时间：{_table_cell(publish_time or '未知')}",
+        f"综合分：{_table_cell(_format_number(post.get('score'), digits=2, default='-'))}",
+        f"点赞：{_format_int(post.get('likes'))}",
+        f"评论：{_format_int(post.get('comments'))}",
+        f"转发：{_format_int(post.get('reposts'))}",
+    ]
+    values.append(f"原帖：{_post_link(post_url)}")
+    return "> " + " · ".join(values)
 
 
 def _table_cell(value: Any) -> str:

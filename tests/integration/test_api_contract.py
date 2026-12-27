@@ -6,10 +6,14 @@ import threading
 import unittest
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
 from urllib.error import HTTPError
+from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 import core.config as config_module
+from core.crawl_types import CrawlConfig
+from core.job import CrawlJob
 from server.handlers import AppRequestHandler
 from tests.helpers import assert_json_ok
 
@@ -64,6 +68,19 @@ class ApiContractTests(unittest.TestCase):
         assert_json_ok(self, response)
         self.assertFalse(response["data"]["can_start"])
         self.assertTrue(response["data"]["checks"])
+
+    def test_status_only_skips_exact_revision_of_same_job(self) -> None:
+        cfg = CrawlConfig("100808abc", "")
+        job = CrawlJob(cfg, Path(self._temp_config_dir.name))
+        with patch("server.handlers.get_current_job", return_value=job) as current:
+            initial = self.get_json("/api/status")["job"]
+            url = "/api/status?" + urlencode({"since": initial["revision"]})
+            self.assertEqual(self.get_json(url)["job"], {"unchanged": True})
+            self.assertEqual(self.get_json("/api/status")["job"], initial)
+            job.update_progress(current=4, total=20, stage="crawl")
+            self.assertEqual(self.get_json(url)["data"]["job"]["progress"]["current"], 4)
+            current.return_value = CrawlJob(cfg, job.output_dir)
+            self.assertNotEqual(self.get_json(url)["job"]["id"], job.id)
 
     def test_cache_status_and_reexport_error_contracts(self) -> None:
         cache_missing = self.post_json("/api/cache-status", {"run_dir": "output/not_exists_for_api_contract"})

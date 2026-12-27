@@ -1,37 +1,44 @@
 window.WeiboHistory = {
-  createController({ ui, controls, api, setBusy, escapeHtml, escapeAttr, copyText, showToast, appendClientLog, renderJob }) {
+  createController({ ui, controls, api, setBusy, escapeHtml, escapeAttr, copyText, showToast, appendClientLog, renderJob, startRecovery, getCurrentJob }) {
     let items = [];
     let dropdownOpen = false;
     let currentDetailItem = null;
 
-    async function load() {
-      if (!ui.historyList) return;
+    let latest = 0;
+    let scanning = null;
+    async function refresh(cached) {
+      const ticket = ++latest;
       try {
-        const response = await api("/api/history/scan", {
-          method: "POST",
-          body: JSON.stringify({ output_dir: "output" }),
+        const response = cached ? await api("/api/history") : await api("/api/history/scan", {
+          method: "POST", body: JSON.stringify({ output_dir: "output" }),
         });
+        if (ticket !== latest) return;
         const data = response.data || response;
         items = data.items || data.history?.items || [];
         render();
+        return data;
       } catch (err) {
         appendClientLog(err.message);
       }
     }
 
+    async function bootstrap() {
+      if (!ui.historyList) return;
+      await refresh(true);
+      await load();
+    }
+
+    function load() {
+      if (!ui.historyList) return;
+      if (!scanning) scanning = refresh(false).finally(() => { scanning = null; });
+      return scanning;
+    }
+
     async function scan() {
       setBusy(controls.historyScan, true, "扫描中");
       try {
-        const response = await api("/api/history/scan", {
-          method: "POST",
-          body: JSON.stringify({ output_dir: "output" }),
-        });
-        const data = response.data || response;
-        items = data.items || data.history?.items || [];
-        render();
-        showToast(`扫描完成：${data.scanned || 0} 个任务`);
-      } catch (err) {
-        appendClientLog(err.message);
+        const data = await load();
+        if (data) showToast(`扫描完成：${data.scanned || 0} 个任务`);
       } finally {
         setBusy(controls.historyScan, false);
       }
@@ -114,7 +121,8 @@ window.WeiboHistory = {
     function renderItem(item) {
       const files = item.files || {};
       const title = item.super_topic_name || item.super_topic_id || item.super_topic || "未知超话";
-      const badges = ["markdown", "docx", "excel", "csv", "summary", "weibo_body", "images"]
+      const reportKind = item.report_mode === "activity" ? "2026暑期活动" : item.report_mode === "monthly" ? `月刊${item.report_month ? ` · ${item.report_month}` : ""}` : "周报";
+      const badges = ["markdown", "docx", "excel", "csv", "summary", "weibo_body", "images", "activity_review", "activity_data"]
         .map((key) => `<span class="mini-badge ${files[key] ? "ok" : ""}">${fileLabel(key)}</span>`)
         .join("");
       return `
@@ -126,12 +134,15 @@ window.WeiboHistory = {
               <p class="history-path">${escapeHtml(item.report_dir || "")}</p>
             </div>
             <div class="history-status">
+              <span class="mini-badge">${escapeHtml(reportKind)}</span>
               <span class="mini-badge">${escapeHtml(item.status || "unknown")}</span>
               <span class="mini-badge ${item.can_reexport ? "ok" : ""}">${item.can_reexport ? "可重新生成" : "缓存不完整"}</span>
             </div>
           </div>
           <div class="history-stats">
             <span>入选 ${Number(item.selected_count || 0)}</span>
+            ${item.eligible_count != null ? `<span>合格 ${Number(item.eligible_count)}</span>` : ""}
+            ${item.candidate_count ? `<span>候选 ${Number(item.candidate_count)}</span>` : ""}
             <span>总帖 ${Number(item.total_posts || 0)}</span>
             <span>警告 ${Number(item.warnings_count || 0)}</span>
             <span>失败图 ${Number(item.failed_images_count || 0)}</span>
@@ -141,6 +152,8 @@ window.WeiboHistory = {
             <button type="button" class="secondary small-button" data-history-open>打开目录</button>
             <button type="button" class="secondary small-button" data-history-cache>检查缓存</button>
             <button type="button" class="secondary small-button" data-history-reexport ${item.can_reexport ? "" : "disabled"}>重新生成</button>
+            ${item.can_reexport && item.report_mode !== "activity" ? '<button type="button" class="secondary small-button" data-history-images>仅重排长图</button>' : ""}
+            ${item.checkpoint ? `<button type="button" class="secondary small-button" data-history-resume>${item.checkpoint === "posts_scored" ? "补抓与续跑" : "断点续跑"}</button>` : ""}
             <button type="button" class="secondary small-button" data-history-copy="${escapeAttr(item.report_dir || "")}">复制路径</button>
             <button type="button" class="secondary small-button" data-history-detail>查看详情</button>
             <button type="button" class="secondary small-button danger-button" data-history-remove>删除</button>
@@ -156,6 +169,8 @@ window.WeiboHistory = {
       if (event.target.closest("[data-history-open]")) return openDir(runId);
       if (event.target.closest("[data-history-cache]")) return checkCache(runId);
       if (event.target.closest("[data-history-reexport]")) return reexport(runId);
+      if (event.target.closest("[data-history-images]")) return reexport(runId, true);
+      if (event.target.closest("[data-history-resume]")) return showDetail(item);
       const copy = event.target.closest("[data-history-copy]");
       if (copy) return copyText(copy.dataset.historyCopy || "", "路径已复制");
       if (event.target.closest("[data-history-detail]")) return showDetail(item);
@@ -183,8 +198,17 @@ window.WeiboHistory = {
       }
     }
 
-    async function reexport(runId) {
-      if (!confirm("确定要从该历史任务的 cache 重新生成报告吗？")) return;
+    function busy() {
+      if (!["running", "awaiting_selection", "exporting"].includes(getCurrentJob?.()?.status)) return false;
+      showToast("请先完成当前任务。", "warning");
+      return true;
+    }
+
+    async function reexport(runId, onlyImages = false) {
+      if (busy()) return;
+      const types = onlyImages ? ["long_images"] : selectedExportTypes();
+      if (!types.length) return showToast("请至少选择一种重新生成格式。", "warning");
+      if (!confirm(onlyImages ? "仅更新这份报告的长图、预览和压缩包？" : "确定要从该历史任务的 cache 重新生成报告吗？")) return;
       closeDropdown();
       const item = items.find((row) => row.run_id === runId);
       const topicLabel = item?.super_topic_name || item?.super_topic_id || runId;
@@ -200,7 +224,7 @@ window.WeiboHistory = {
       try {
         const response = await api("/api/history/reexport", {
           method: "POST",
-          body: JSON.stringify({ run_id: runId, export_types: selectedExportTypes() }),
+          body: JSON.stringify({ run_id: runId, export_types: types }),
         });
         const data = response.data || response;
         renderJob({
@@ -214,7 +238,6 @@ window.WeiboHistory = {
           result: data.result || null,
         });
         showToast(data.message || "重新生成完成");
-        await load();
       } catch (err) {
         renderJob({
           status: "failed",
@@ -241,15 +264,48 @@ window.WeiboHistory = {
       }
     }
 
+    function recoveryPanel(item) {
+      if (!item.checkpoint) return "";
+      const checkpoint = { posts_raw: "帖子列表", posts_hydrated: "正文补全", posts_scored: "评论与评分" }[item.checkpoint];
+      return `<section class="report-formats">
+        <strong>从「${checkpoint}」继续</strong>
+        <p class="muted">沿用原时间范围和历史数据，用当前登录状态按需联网，另存为新任务。原任务不会被覆盖。请重新核对入选。</p>
+        ${item.checkpoint === "posts_scored" ? `<div class="export-type-row">
+          <label><input type="checkbox" name="retryField" value="text">待核正文</label>
+          <label><input type="checkbox" name="retryField" value="comments">缺失或不全的评论</label>
+          <label><input type="checkbox" name="retryField" value="images">缺失配图</label>
+        </div><p class="muted">勾选后只补抓所选项。不勾选则从评分结果续跑，复用已有图片并补齐缺图。</p>` : ""}
+        <button type="button" class="primary" data-resume-start>另存并续跑</button>
+      </section>`;
+    }
+
+    async function resume(item, button) {
+      if (busy()) return;
+      const targets = [...ui.historyDetailContent.querySelectorAll('input[name="retryField"]:checked')].map(el => el.value);
+      setBusy(button, true, "正在启动");
+      try {
+        await startRecovery(item.run_id, targets);
+        closeDetail();
+        closeDropdown();
+        showToast("已创建独立任务，请留意人工确认步骤。");
+      } catch (err) {
+        showToast(err.message, "warning");
+      } finally {
+        setBusy(button, false);
+      }
+    }
+
     function showDetail(item) {
       if (!item || !ui.historyDetailOverlay) return;
       currentDetailItem = item;
       ui.historyDetailMeta.textContent = item.run_id || "";
       ui.historyDetailContent.innerHTML = `
+        ${recoveryPanel(item)}
         <div class="detail-grid">
           ${detailRow("创建时间", item.created_at)}
           ${detailRow("更新时间", item.updated_at)}
           ${detailRow("超话", item.super_topic_name || item.super_topic_id || item.super_topic)}
+          ${detailRow("刊物类型", item.report_mode === "activity" ? "2026暑期活动" : item.report_mode === "monthly" ? `月刊 ${item.report_month || ""}` : "周报")}
           ${detailRow("时间范围", `${item.window_start || ""} - ${item.window_end || ""}`)}
           ${detailRow("输出目录", item.report_dir)}
           ${detailRow("状态", item.status)}
@@ -259,6 +315,8 @@ window.WeiboHistory = {
           ${detailRow("警告数量", item.warnings_count || 0)}
           ${detailRow("失败图片", item.failed_images_count || 0)}
         </div>`;
+      const button = ui.historyDetailContent.querySelector("[data-resume-start]");
+      button?.addEventListener("click", () => resume(item, button));
       ui.historyDetailOverlay.classList.add("visible");
       ui.historyDetailOverlay.setAttribute("aria-hidden", "false");
     }
@@ -319,9 +377,9 @@ window.WeiboHistory = {
     }
 
     function fileLabel(key) {
-      return { markdown: "MD", docx: "DOCX", excel: "XLSX", csv: "CSV", summary: "summary", weibo_body: "微博正文", images: "images" }[key] || key;
+      return { markdown: "MD", docx: "DOCX", excel: "XLSX", csv: "CSV", summary: "summary", weibo_body: "微博正文", images: "images", activity_review: "活动复核", activity_data: "活动JSON" }[key] || key;
     }
 
-    return { load, scan, render, handleClick, closeDetail, showPreview, closePreview, toggleDropdown, openDropdown, closeDropdown, handleDocumentClick };
+    return { bootstrap, load, scan, render, handleClick, closeDetail, showPreview, closePreview, toggleDropdown, openDropdown, closeDropdown, handleDocumentClick };
   },
 };

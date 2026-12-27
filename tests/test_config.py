@@ -19,13 +19,13 @@ class ConfigTests(unittest.TestCase):
 
     def test_default_config_loads_when_missing(self) -> None:
         data = config.load_config()
-        self.assertEqual(data["version"], 3)
+        self.assertEqual(data["version"], 4)
         self.assertIn("presets", data)
         self.assertIn("global", data)
 
     def test_old_config_migrates(self) -> None:
         data = config.migrate_config({"super_topic": "100808abc", "advanced_mode": True})
-        self.assertEqual(data["version"], 3)
+        self.assertEqual(data["version"], 4)
         flat = config.flatten_active_config(data)
         self.assertEqual(flat["super_topic"], "100808abc")
         self.assertEqual(flat["advanced_mode"], "true")
@@ -49,6 +49,36 @@ class ConfigTests(unittest.TestCase):
 
         fallback = config.migrate_config({"cookie_browser": "firefox"})
         self.assertEqual(fallback["global"]["cookie_browser"], "edge")
+
+    def test_monthly_config_uses_full_calendar_month_without_page_limit(self) -> None:
+        cfg, _output_dir = config.build_crawl_config(
+            {
+                "super_topic": "100808abc",
+                "cookie": "SUB=secret",
+                "report_mode": "monthly",
+                "report_month": "2026-07",
+                "max_pages": "not-used",
+                "topic_comment_factor": "1.0",
+                "pause_seconds": "1.0",
+                "likes_weight": "0.3",
+                "comment_weight": "0.5",
+                "author_reply_weight": "0.2",
+                "repost_weight": "0.1",
+                "output_dir": str(Path(self.tmp.name) / "output"),
+            }
+        )
+
+        self.assertEqual(cfg.report_mode, "monthly")
+        self.assertEqual(cfg.report_month, "2026-07")
+        self.assertEqual(cfg.window_start, config.datetime(2026, 7, 1))
+        self.assertEqual(cfg.window_end, config.datetime(2026, 8, 1))
+        self.assertEqual(cfg.days_window, 31)
+        self.assertEqual(cfg.max_pages, 0)
+
+    def test_parse_report_month_handles_december(self) -> None:
+        start, end = config.parse_report_month("2026-12")
+        self.assertEqual(start, config.datetime(2026, 12, 1))
+        self.assertEqual(end, config.datetime(2027, 1, 1))
 
 
 if __name__ == "__main__":

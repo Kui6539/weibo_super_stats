@@ -4,6 +4,7 @@ import html
 import os
 import re
 from pathlib import Path
+from urllib.parse import quote
 
 from export.image_report.models import CommentBlock, ImageAsset, ImageReportConfig, ImageReportData, PageBlock, PostBlock
 
@@ -14,7 +15,11 @@ def render_preview_html(
     config: ImageReportConfig,
     output_dir: Path,
 ) -> str:
+    if config.theme == "classic":
+        from .renderer_classic import render_preview_html as render_classic
+        return render_classic(data, pages, config, output_dir)
     style = _style(config)
+    theme_class = f"theme-{config.theme}" if config.theme in {"editorial", "sunny"} else "theme-warm"
     page_html = "\n".join(_render_page(data, page, len(pages), config, output_dir) for page in pages)
     return f"""<!doctype html>
 <html lang="zh-CN">
@@ -26,7 +31,7 @@ def render_preview_html(
 {style}
     </style>
   </head>
-  <body>
+  <body class="{theme_class}">
     <main class="preview-stage">
 {page_html}
     </main>
@@ -45,21 +50,51 @@ def _render_page(
     posts = "\n".join(_render_post(post, output_dir, data.emoticons) for post in page.posts)
     if not posts:
         posts = '<section class="empty-card">暂无入选帖子</section>'
-    return f"""      <section class="report-page" data-page="{page.number}" style="width: {config.width}px">
-        <div class="decor decor-dot decor-dot-a"></div>
+    ornaments = """        <div class="decor decor-dot decor-dot-a"></div>
         <div class="decor decor-dot decor-dot-b"></div>
         <div class="decor decor-spark decor-spark-a">✦</div>
+        <div class="decor decor-grid decor-grid-a" aria-hidden="true"></div>
+        <div class="decor decor-ring decor-ring-a" aria-hidden="true"></div>
+        <div class="decor decor-diamond decor-diamond-a" aria-hidden="true"></div>"""
+    page_variant = " editorial-page" if config.theme == "editorial" else ""
+    display_title = _display_title(data)
+    title = _e(display_title)
+    date_range = _e(data.date_range)
+    if config.theme == "sunny":
+        ornaments = f'<div class="page-ornaments" aria-hidden="true">{ornaments}</div>'
+        publication = data.title.strip() or "Warma超话周报"
+        if data.issue != "生贺特辑" and display_title.startswith(publication + " "):
+            issue = display_title[len(publication) + 1:]
+            title = f'<span>{_e(publication)}</span> <span class="issue">{_e(issue)}</span>'
+        if data.issue == "生贺特辑" or any(post.birthday_special for post in page.posts):
+            page_variant = " birthday-page"
+            # Keep the full cutoff timestamp on one line and its note below.
+            if "（" in date_range:
+                date_range = "<span>" + date_range.replace("（", "<br>（", 1) + "</span>"
+        elif data.issue.endswith("月"):
+            page_variant = " monthly-page"
+    footer = (
+        f'''        <footer class="page-footer">
+          <span>Warma Super Topic <i>✦</i> Made for Weibo</span>
+          <span class="page-number">{page.number:02d} <em>/ {page_count:02d}</em></span>
+        </footer>'''
+        if config.theme == "warm_legacy"
+        else f'''        <footer class="page-footer">
+          <span class="page-number" aria-label="第 {page.number} 页，共 {page_count} 页">{page.number:02d} <em>/ {page_count:02d}</em></span>
+        </footer>'''
+    )
+    return f"""      <section class="report-page{page_variant}" data-page="{page.number}" style="width: {config.width}px">
+{ornaments}
         <header class="page-header">
-          <h1>{_e(_display_title(data))}</h1>
-          <p class="date-range">{_e(data.date_range)}</p>
+          <div class="header-eyebrow"><span></span>超话精选<span></span></div>
+          <h1>{title}</h1>
+          <p class="date-range">{date_range}</p>
+          <div class="header-rule"><span>✦</span></div>
         </header>
         <div class="post-stack">
 {posts}
         </div>
-        <footer class="page-footer">
-          <span>Made for Weibo</span>
-          <span>Warma Super Topic</span>
-        </footer>
+{footer}
       </section>"""
 
 
@@ -71,11 +106,18 @@ def _render_post(post: PostBlock, output_dir: Path, emoticons: dict[str, str]) -
         ("综合分", f"{post.score:.2f}" if post.score else "-"),
     ]
     stat_html = "".join(f'<span><b>{_e(value)}</b>{_e(label)}</span>' for label, value in stats)
+    stats_html = "" if post.birthday_special else f'<div class="stats-row">{stat_html}</div>'
+    comment_title = "Warma 的评论" if post.birthday_special else "热评"
     image_html = "".join(_render_image(image, output_dir, "post-image") for image in post.images)
     comments = "".join(_render_comment(comment, output_dir, emoticons) for comment in post.comments)
+    variant = "post-block--visual" if post.images else "post-block--text"
+    if post.comments:
+        variant += " post-block--comments"
+    if post.birthday_special:
+        variant += " post-block--birthday"
     comments_html = (
         f"""          <section class="comment-card">
-            <div class="comment-title">热评</div>
+            <div class="comment-title">{comment_title}</div>
             <div class="comment-list">
 {comments}
             </div>
@@ -83,10 +125,10 @@ def _render_post(post: PostBlock, output_dir: Path, emoticons: dict[str, str]) -
         if comments
         else ""
     )
-    return f"""          <article class="post-block" data-post-id="{_attr(post.post_id)}">
+    return f"""          <article class="post-block {variant}" data-post-id="{_attr(post.post_id)}">
             <section class="main-card">
               <div class="post-head">
-                <div>
+                <div class="post-head-main">
                   <span class="rank">No. {post.rank:02d}</span>
                   <strong>@{_e(post.author)}</strong>
                   <small>{_e(post.publish_time)}</small>
@@ -96,7 +138,7 @@ def _render_post(post: PostBlock, output_dir: Path, emoticons: dict[str, str]) -
               <div class="image-flow">
 {image_html}
               </div>
-              <div class="stats-row">{stat_html}</div>
+              {stats_html}
             </section>
 {comments_html}
           </article>"""
@@ -105,7 +147,8 @@ def _render_post(post: PostBlock, output_dir: Path, emoticons: dict[str, str]) -
 def _render_comment(comment: CommentBlock, output_dir: Path, emoticons: dict[str, str]) -> str:
     user = f'<strong>@{_e(comment.user_name)}</strong>' if comment.user_name else ""
     images = "".join(_render_image(image, output_dir, "comment-image") for image in comment.images)
-    return f"""              <div class="comment-item">
+    target_class = " is-warma" if comment.user_name == "_warma_" else ""
+    return f"""              <div class="comment-item{target_class}">
                 <div class="comment-meta">{user}</div>
                 <div class="comment-text">{_render_inline_text(comment.text or "（图片评论）", emoticons)}</div>
                 <div class="comment-images">{images}</div>
@@ -152,7 +195,8 @@ def _asset_src(image: ImageAsset, output_dir: Path) -> str:
     if not path.exists() or not path.is_file():
         return ""
     try:
-        return Path(os.path.relpath(path.resolve(), output_dir.resolve())).as_posix()
+        relative = Path(os.path.relpath(path.resolve(), output_dir.resolve())).as_posix()
+        return quote(relative, safe="/")
     except Exception:
         return path.resolve().as_uri()
 
@@ -160,7 +204,11 @@ def _asset_src(image: ImageAsset, output_dir: Path) -> str:
 def _display_title(data: ImageReportData) -> str:
     title = data.title.strip() or "Warma超话周报"
     issue = data.issue.strip()
+    if issue == "生贺特辑":
+        return title if issue in title else f"{title} {issue}"
     if issue:
+        if issue.endswith("月"):
+            return title if issue in title else f"{title} {issue}"
         normalized_issue = issue
         if normalized_issue.startswith("第") and normalized_issue.endswith("期"):
             normalized_issue = normalized_issue[1:-1].strip()
@@ -170,283 +218,9 @@ def _display_title(data: ImageReportData) -> str:
 
 
 def _style(config: ImageReportConfig) -> str:
-    font_face = _font_face(config)
-    return f"""
-{font_face}
-:root {{
-  --page-width: {config.width}px;
-  --paper: #ffe7a8;
-  --paper-deep: #f6cf75;
-  --cream: #fffaf0;
-  --cream-strong: #fff3cf;
-  --comment-bg: #f7ddba;
-  --comment-item: #fff7e7;
-  --ink: #5a321d;
-  --soft-ink: #865535;
-  --line: #e9bd70;
-  --shadow: rgba(92, 54, 24, 0.14);
-}}
-* {{
-  box-sizing: border-box;
-}}
-html,
-body {{
-  margin: 0;
-  min-height: 100%;
-  background: #f2dfbc;
-  color: var(--ink);
-  font-family: "WeiboImageReport", "Source Han Sans SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif;
-}}
-.preview-stage {{
-  display: grid;
-  gap: 32px;
-  justify-content: center;
-  padding: 32px;
-}}
-.report-page {{
-  position: relative;
-  overflow: hidden;
-  padding: 46px 48px 42px;
-  background:
-    radial-gradient(circle at 9% 7%, rgba(255, 255, 255, 0.52) 0 72px, transparent 74px),
-    linear-gradient(180deg, var(--paper), #ffefbe 45%, #ffe1a0);
-  border: 3px solid #e8ba65;
-  border-radius: 36px;
-  box-shadow: 0 16px 42px var(--shadow);
-}}
-.page-header {{
-  position: relative;
-  z-index: 1;
-  margin-bottom: 38px;
-  text-align: center;
-}}
-h1 {{
-  margin: 0;
-  color: var(--ink);
-  font-size: 50px;
-  line-height: 1.18;
-  letter-spacing: 0;
-}}
-.date-range {{
-  margin: 12px 0 0;
-  color: var(--soft-ink);
-  font-size: 26px;
-  line-height: 1.3;
-}}
-.post-stack {{
-  position: relative;
-  z-index: 1;
-  display: grid;
-  gap: 34px;
-}}
-.post-block {{
-  display: grid;
-  gap: 10px;
-}}
-.main-card,
-.comment-card,
-.empty-card {{
-  border: 2px solid rgba(137, 78, 31, 0.18);
-  border-radius: 30px;
-  box-shadow: 0 12px 26px rgba(88, 47, 21, 0.10);
-}}
-.main-card {{
-  padding: 30px 34px 34px;
-  background: var(--cream);
-}}
-.post-head {{
-  display: flex;
-  justify-content: space-between;
-  gap: 22px;
-  align-items: flex-start;
-}}
-.post-head strong {{
-  display: inline-block;
-  margin-left: 10px;
-  color: var(--ink);
-  font-size: 30px;
-  line-height: 1.25;
-}}
-.post-head small {{
-  display: block;
-  margin-top: 8px;
-  color: var(--soft-ink);
-  font-size: 21px;
-}}
-.rank {{
-  display: inline-block;
-  padding: 7px 13px;
-  border-radius: 999px;
-  background: #f2cb75;
-  color: #674020;
-  font-size: 20px;
-  font-weight: 900;
-}}
-.stats-row {{
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 12px;
-  margin: 24px 0 0;
-}}
-.stats-row span {{
-  min-width: 0;
-  padding: 14px 8px;
-  border-radius: 20px;
-  background: var(--cream-strong);
-  color: var(--soft-ink);
-  font-size: 18px;
-  line-height: 1.25;
-  text-align: center;
-}}
-.stats-row b {{
-  display: block;
-  color: var(--ink);
-  font-size: 24px;
-  line-height: 1.2;
-}}
-.post-content,
-.comment-text {{
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}}
-.weibo-emoticon {{
-  display: inline-block;
-  width: 1.22em;
-  height: 1.22em;
-  margin: 0 0.04em;
-  object-fit: contain;
-  vertical-align: -0.22em;
-}}
-.post-content {{
-  color: #55301d;
-  font-size: 31px;
-  line-height: 1.42;
-}}
-.image-flow,
-.comment-images {{
-  display: grid;
-  gap: 22px;
-  margin-top: 26px;
-}}
-.post-image,
-.comment-image {{
-  display: block;
-  height: auto;
-  border-radius: 24px;
-  border: 2px solid rgba(126, 73, 31, 0.13);
-  background: #fff3d6;
-}}
-.post-image {{
-  width: 88%;
-  margin-inline: auto;
-}}
-.comment-image {{
-  width: 100%;
-}}
-.comment-card {{
-  padding: 24px 28px 28px;
-  background: var(--comment-bg);
-}}
-.comment-title {{
-  display: inline-block;
-  margin-bottom: 18px;
-  padding: 8px 16px;
-  border-radius: 999px;
-  background: #8a5632;
-  color: #fff6e6;
-  font-size: 22px;
-  font-weight: 900;
-}}
-.comment-list {{
-  display: grid;
-  gap: 16px;
-}}
-.comment-item {{
-  padding: 20px 22px;
-  border-radius: 24px;
-  background: var(--comment-item);
-  border: 2px solid rgba(142, 84, 41, 0.11);
-}}
-.comment-meta {{
-  margin-bottom: 10px;
-  color: var(--soft-ink);
-  font-size: 22px;
-  line-height: 1.3;
-}}
-.comment-text {{
-  color: #5c3723;
-  font-size: 27px;
-  line-height: 1.42;
-}}
-.comment-image {{
-  border-radius: 20px;
-}}
-.image-placeholder {{
-  display: grid;
-  min-height: 126px;
-  place-items: center;
-  padding: 24px;
-  border: 2px dashed #c99452;
-  border-radius: 24px;
-  background: rgba(255, 255, 255, 0.45);
-  color: var(--soft-ink);
-  font-size: 24px;
-  font-weight: 800;
-}}
-.page-footer {{
-  position: relative;
-  z-index: 1;
-  display: flex;
-  justify-content: space-between;
-  margin-top: 34px;
-  color: rgba(88, 52, 29, 0.62);
-  font-size: 18px;
-  font-weight: 700;
-}}
-.empty-card {{
-  padding: 56px;
-  background: var(--cream);
-  color: var(--soft-ink);
-  font-size: 28px;
-  text-align: center;
-}}
-.decor {{
-  position: absolute;
-  pointer-events: none;
-  opacity: 0.42;
-}}
-.decor-dot {{
-  width: 22px;
-  height: 22px;
-  border-radius: 50%;
-  background: #bc7c3b;
-}}
-.decor-dot-a {{
-  right: 56px;
-  top: 172px;
-}}
-.decor-dot-b {{
-  left: 38px;
-  bottom: 82px;
-  width: 15px;
-  height: 15px;
-}}
-.decor-spark {{
-  color: #9b622f;
-  font-size: 38px;
-  line-height: 1;
-}}
-.decor-spark-a {{
-  right: 112px;
-  bottom: 54px;
-}}
-@media print {{
-  .preview-stage {{
-    padding: 0;
-    gap: 0;
-  }}
-}}
-"""
+    theme = config.theme if config.theme in {"editorial", "warm_legacy", "sunny"} else "warm"
+    styles = Path(__file__).with_name(f"{theme}.css").read_text(encoding="utf-8")
+    return _font_face(config) + "\n" + styles
 
 
 def _font_face(config: ImageReportConfig) -> str:

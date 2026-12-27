@@ -3,6 +3,8 @@ const $ = window.WeiboUtils?.$ || ((id) => document.getElementById(id));
 const fields = {
   superTopic: $("superTopic"),
   cookie: $("cookie"),
+  reportMode: $("reportMode"),
+  reportMonth: $("reportMonth"),
   windowStart: $("windowStart"),
   windowEnd: $("windowEnd"),
   maxPages: $("maxPages"),
@@ -92,6 +94,9 @@ const ui = {
   logDragHandle: $("logDragHandle"),
   candidatePanel: $("candidatePanel"),
   candidateList: $("candidateList"),
+  candidateFilterbar: $("candidateFilterbar"),
+  commentTabs: $("commentTabs"),
+  commentSearch: $("commentSearch"),
   pickCount: $("pickCount"),
   resultPanel: $("resultPanel"),
   resultList: $("resultList"),
@@ -103,7 +108,11 @@ const ui = {
   cookieSummary: $("cookieSummary"),
   cookieStateBadge: $("cookieStateBadge"),
   cookieEditor: $("cookieEditor"),
+  loginOptions: $("loginOptions"),
   advancedFields: $("advancedFields"),
+  reportMonthField: $("reportMonthField"),
+  weeklyWindowFields: $("weeklyWindowFields"),
+  periodHint: $("periodHint"),
   preflightPanel: $("preflightPanel"),
   preflightSummary: $("preflightSummary"),
   preflightList: $("preflightList"),
@@ -112,9 +121,7 @@ const ui = {
   preflightModalList: $("preflightModalList"),
   helpOverlay: $("helpOverlay"),
   helpDialog: $("helpDialog"),
-  helpDragHandle: $("helpDragHandle"),
   helpContent: $("helpContent"),
-  helpPath: $("helpPath"),
   helpClose: $("helpCloseBtn"),
   historyTopbar: $("historyTopbar"),
   historyDropdown: $("historyDropdown"),
@@ -180,7 +187,10 @@ const themeController = window.WeiboTheme.createController({
   onChange: () => saveConfigNow(),
 });
 
+const publication = window.WeiboPublication.createController({ api, showToast, fields });
+
 const formController = window.WeiboForm.createController({
+  publication,
   fields,
   controls,
   ui,
@@ -232,6 +242,7 @@ const previewController = window.WeiboPreview.createController({
 });
 
 const cacheController = window.WeiboCache.createController({
+  publication,
   ui,
   controls,
   api,
@@ -267,6 +278,17 @@ const historyController = window.WeiboHistory.createController({
   progressController,
   previewController,
   renderJob: (job) => taskController?.renderJob(job),
+  getCurrentJob: () => taskController?.getCurrentJob(),
+  startRecovery: async (runId, repair) => {
+    const response = await api("/api/history/resume", {
+      method: "POST", body: JSON.stringify({ run_id: runId, repair, cookie: fields.cookie.value.trim() }),
+    });
+    candidatesController.reset();
+    cacheController.resetPreviewCache();
+    previewController.reset();
+    taskController.renderJob(response.data?.job ?? response.job);
+    taskController.startPolling();
+  },
 });
 
 const outputCleanupController = window.WeiboOutputCleanup.createController({
@@ -284,7 +306,6 @@ const helpController = window.WeiboHelp.createController({
   api,
   previewController,
   appendClientLog,
-  clamp,
 });
 
 const particlesController = window.WeiboParticles.createController({
@@ -323,6 +344,7 @@ const preflightController = window.WeiboPreflight.createController({
 });
 
 taskController = window.WeiboTask.createController({
+  publication,
   controls,
   api,
   setBusy,
@@ -408,11 +430,10 @@ configController
   .initDefaults()
   .then(async () => {
     preflightController.restoreCache();
+    // Live status must not wait for scanning the output tree.
+    taskController.refreshStatus();
+    historyController.bootstrap();
     await presetController.load();
-    await historyController.load();
-    await outputCleanupController.loadSummary();
-    await taskController.refreshStatus();
-    await helpController.load();
   })
   .catch((err) => {
     appendClientLog(err.message);

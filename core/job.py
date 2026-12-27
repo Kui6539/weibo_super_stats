@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import re
 import threading
+from time import monotonic
 import uuid
 from datetime import datetime
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
@@ -24,29 +26,40 @@ from core.events import (
 )
 from core.history import add_history_item_from_manifest
 from core.paths import make_run_dir
-from core.recovery import recovery_suggestions_for_status
+from core.recovery import failure_diagnostic, recovery_suggestions_for_status
 from crawler import (
     WeiboSuperTopicCrawler,
     download_post_images,
-    export_posts_csv,
-    export_posts_xlsx,
-    export_weekly_report_docx,
-    export_weekly_report_md,
-    export_weekly_report_sum_docx,
     parse_super_topic_id,
     select_weekly_posts,
-    write_summary_txt,
 )
 from export.context import ExportContext
+from export.activity_exporter import export_activity_package
 from export.image_report import export_image_report
-from export.manifest import build_manifest, write_manifest
+from export.manifest import build_manifest, finish_report, manifest_to_result
+from export.scheduler import generate_reports, work_units
+from core.formats import normalize_export_types
+from core.quality import integrity
+from core.resume import ResumePlan
+from core.birthday_runs import BirthdayExport, new_package
+from core.run_guard import reserve_runs
 from export.summary_exporter import analyze_active_period, build_summary
-from export.weibo_body_exporter import export_weibo_body
-from modules.comments.ranking import build_comment_leaderboards
-from modules.text_cleaning import remove_weibo_private_chars
+from export.report_helpers import build_candidate_audit
+from modules.comments.ranking import build_comment_leaderboards, top_boards
+from modules.comments.selection import build_comment_review, validate_comment_selection, apply_comment_selection
+from modules.activity_rules import ACTIVITY_REPORT_MODE
+from modules.post_archive import PostArchiveStore
+from modules.text_cleaning import clean_post_text, remove_weibo_private_chars
 from modules.topic import build_report_title
+from modules.images.url_extract import dedup_image_urls
 
 ACTIVE_STATUSES = {"running", "awaiting_selection", "exporting"}
+WEEKLY_CANDIDATE_COUNT = 25
+WEEKLY_COLLECTION_COUNT = 15
+MONTHLY_CANDIDATE_COUNT = 40
+MONTHLY_COLLECTION_COUNT = 30
+SHARED_COMMENT_CACHE_DIR = Path(__file__).resolve().parents[1] / "cache" / "weibo_comments"
+SHARED_POST_ARCHIVE_DIR = Path(__file__).resolve().parents[1] / "cache" / "weibo_posts"
 _console_lock = threading.Lock()
 _job_lock = threading.RLock()
 _current_job: CrawlJob | None = None
@@ -82,6 +95,12 @@ def to_int(value: Any) -> int:
         return 0
 
 
+def report_selection_policy(report_mode: str) -> tuple[int, int]:
+    if str(report_mode or "").strip().lower() == "monthly":
+        return MONTHLY_CANDIDATE_COUNT, MONTHLY_COLLECTION_COUNT
+    return WEEKLY_CANDIDATE_COUNT, WEEKLY_COLLECTION_COUNT
+
+
 def to_float(value: Any) -> float:
     try:
         return float(value or 0)
@@ -98,10 +117,10 @@ def split_multi_value(value: Any) -> list[str]:
 
 
 def serialize_candidate(post: dict, index: int) -> dict[str, Any]:
-    content = remove_weibo_private_chars(str(post.get("content", "") or "")).strip()
+    content = clean_post_text(post.get("content"), post.get("raw_content"))
     image_count = to_int(post.get("image_count"))
     if image_count <= 0:
-        image_count = len(split_multi_value(post.get("original_image_urls")))
+        image_count = len(dedup_image_urls(split_multi_value(post.get("original_image_urls"))))
     preview_paths = [
         path
         for path in split_multi_value(post.get("image_local_paths"))
@@ -115,6 +134,7 @@ def serialize_candidate(post: dict, index: int) -> dict[str, Any]:
         "content": compact_content(content),
         "content_excerpt": compact_content(content, max_chars=160),
         "content_full": content,
+        "full_text_status": post.get("full_text_status", ""),
         "score": round(to_float(post.get("score")), 2),
         "score_detail": dict(post.get("score_detail") or {}),
         "likes": to_int(post.get("likes")),
@@ -129,9 +149,9 @@ def serialize_candidate(post: dict, index: int) -> dict[str, Any]:
 def count_expected_images(posts: list[dict]) -> int:
     total = 0
     for post in posts:
-        total += len(split_multi_value(post.get("original_image_urls")))
-        for comment in list(post.get("top_comments_data") or []):
-            total += len(split_multi_value(comment.get("image_urls")))
+        total += len(dedup_image_urls(split_multi_value(post.get("original_image_urls"))))
+        for comment in list(post.get("all_comments_data" if post.get("download_all_comment_images") else "top_comments_data") or []):
+            total += len(dedup_image_urls(split_multi_value(comment.get("image_urls"))))
     return total
 
 
@@ -179,16 +199,31 @@ def build_images_manifest(run_dir: Path, posts: list[dict]) -> dict[str, Any]:
             )
 
     for post in posts:
+        recorded = post.get("image_download_results")
+        if isinstance(recorded, list):
+            for entry in recorded:
+                row = dict(entry)
+                path_text = row.get("local_path") or ""
+                path = Path(path_text) if path_text else None
+                if path and not path.is_absolute():
+                    path = run_dir / path
+                if row.get("ok") and path and path.is_file():
+                    row["local_path"] = rel(str(path))
+                    success.append(row)
+                else:
+                    row["ok"] = False
+                    failed.append(row)
+            continue
         add_rows(
             post,
-            split_multi_value(post.get("original_image_urls")),
+            dedup_image_urls(split_multi_value(post.get("original_image_urls"))),
             split_multi_value(post.get("image_local_paths")),
             "post_image",
         )
-        for comment in list(post.get("top_comments_data") or []):
+        for comment in list(post.get("all_comments_data" if post.get("download_all_comment_images") else "top_comments_data") or []):
             add_rows(
                 post,
-                split_multi_value(comment.get("image_urls")),
+                dedup_image_urls(split_multi_value(comment.get("image_urls"))),
                 split_multi_value(comment.get("image_local_paths")),
                 "comment_image",
             )
@@ -202,13 +237,19 @@ def build_images_manifest(run_dir: Path, posts: list[dict]) -> dict[str, Any]:
 
 
 class CrawlJob:
-    def __init__(self, cfg: CrawlConfig, output_dir: Path) -> None:
+    def __init__(self, cfg: CrawlConfig, output_dir: Path, resume: ResumePlan | None = None,
+                 *, birthday_export: BirthdayExport | None = None) -> None:
+        self.birthday_export = birthday_export
+        self.resume = resume
+        self.saved_selection = {}
         self.id = str(uuid.uuid4())
         self.cfg = cfg
         self.output_dir = output_dir
         self.status = "running"
         self.started_at = datetime.now()
         self.updated_at = self.started_at
+        self._stage_started = monotonic()
+        self._durations = {}
         self.stage = "idle"
         self.stage_label = STAGE_LABELS["idle"]
         self.last_work_stage = "init"
@@ -221,14 +262,18 @@ class CrawlJob:
         self.subtasks: list[dict[str, Any]] = []
         self.logs: list[dict[str, str]] = []
         self.events: list[JobEvent] = []
+        self._revision = 0
+        self.integrity = {}
         self.candidates: list[dict[str, Any]] = []
         self.required_pick_count = 0
+        self.comment_candidates: dict[str, list[dict]] = {}
+        self.comment_selection: dict[str, list[str]] | None = None
         self.result: dict[str, Any] | None = None
         self.error: str | None = None
         self.selected_indexes: list[int] | None = None
         self.cancel_requested = threading.Event()
         self.super_topic_name = ""
-        self.report_title = build_report_title("", self.cfg.super_topic)
+        self.report_title = build_report_title("", self.cfg.super_topic, self.cfg.report_mode)
 
         self._candidate_posts: list[dict] = []
         self._lock = threading.RLock()
@@ -242,10 +287,26 @@ class CrawlJob:
     def log(self, message: str) -> None:
         self.add_log(message)
 
+    def _switch_stage(self, stage):
+        # Called under _lock. Accumulate repeated visits (activity search, retries).
+        if self.stage != stage:
+            now = monotonic()
+            if self.stage in STAGE_ORDER[:-1]:
+                self._durations[self.stage] = self._durations.get(self.stage, 0.0) + now - self._stage_started
+            self._stage_started = now
+            self.stage = stage
+
+    def stage_seconds(self):
+        with self._lock:
+            elapsed = self._durations.copy()
+            if self.stage in STAGE_ORDER[:-1]:
+                elapsed[self.stage] = elapsed.get(self.stage, 0.0) + monotonic() - self._stage_started
+            return {key: round(value, 3) for key, value in elapsed.items()}
+
     def set_stage(self, stage: str, label: str | None = None, message: str | None = None) -> None:
         clean_stage = stage if stage in STAGE_LABELS else "idle"
         with self._lock:
-            self.stage = clean_stage
+            self._switch_stage(clean_stage)
             if clean_stage in STAGE_ORDER:
                 self.last_work_stage = clean_stage
             self.stage_label = label or stage_label(clean_stage)
@@ -264,6 +325,11 @@ class CrawlJob:
                 )
             )
 
+    def _stage_label(self, stage):
+        if self.cfg.report_mode == "birthday" and stage == "score":
+            return "核对生贺评论"
+        return stage_label(stage)
+
     def update_progress(
         self,
         current: int | None = None,
@@ -274,8 +340,8 @@ class CrawlJob:
     ) -> None:
         with self._lock:
             if stage:
-                self.stage = stage if stage in STAGE_LABELS else self.stage
-                self.stage_label = stage_label(self.stage)
+                self._switch_stage(stage if stage in STAGE_LABELS else self.stage)
+                self.stage_label = self._stage_label(self.stage)
                 if self.stage in STAGE_ORDER:
                     self.last_work_stage = self.stage
             if current is not None:
@@ -350,11 +416,16 @@ class CrawlJob:
             self.updated_at = datetime.now()
         console_log(str(message), timestamp=timestamp)
 
-    def snapshot(self) -> dict[str, Any]:
+    def snapshot(self, since: str = "") -> dict[str, Any]:
         with self._lock:
+            revision = f"{self.id}:{self._revision}"
+            if since == revision:
+                return {"unchanged": True}
             subtasks = self._build_subtasks_unlocked()
             return {
                 "id": self.id,
+                "revision": revision,
+                "report_mode": self.cfg.report_mode,
                 "status": self.status,
                 "stage": self.stage,
                 "stage_label": self.stage_label,
@@ -367,6 +438,9 @@ class CrawlJob:
                 "events": [event.to_dict() for event in self.events[-SNAPSHOT_LIMIT:]],
                 "candidates": list(self.candidates),
                 "required_pick_count": self.required_pick_count,
+                "integrity": dict(self.integrity),
+                "saved_selection": self.saved_selection if self.status == "awaiting_selection" else {},
+                "comment_candidates": self.comment_candidates if self.status == "awaiting_selection" else {},
                 "result": visible_job_result(self.result),
                 "error": self.error,
                 "cancel_requested": self.cancel_requested.is_set(),
@@ -375,7 +449,7 @@ class CrawlJob:
                 ),
             }
 
-    def submit_selection(self, indexes: list[Any]) -> None:
+    def submit_selection(self, indexes: list[Any], comment_selection=None) -> None:
         with self._lock:
             if self.status != "awaiting_selection":
                 raise ValueError("当前任务不在人工筛选阶段。")
@@ -397,9 +471,11 @@ class CrawlJob:
             if not cleaned:
                 raise ValueError("请至少勾选 1 条帖子。")
 
+            if self.comment_candidates:
+                self.comment_selection = validate_comment_selection(self.comment_candidates, comment_selection)
             self.selected_indexes = cleaned[:target]
             self.status = "exporting"
-            self.stage = "images"
+            self._switch_stage("images")
             self.last_work_stage = "images"
             self.stage_label = stage_label("images")
             self.progress.update(
@@ -444,7 +520,7 @@ class CrawlJob:
             self.progress["message"] = message
             if self.status == "awaiting_selection":
                 self.status = "cancelled"
-                self.stage = "cancelled"
+                self._switch_stage("cancelled")
                 self.stage_label = stage_label("cancelled")
             self._append_event_unlocked(
                 JobEvent(type="warning", stage=self.stage, message=message, level="warning")
@@ -460,7 +536,7 @@ class CrawlJob:
     def _set_failed(self, message: str) -> None:
         with self._lock:
             self.status = "failed"
-            self.stage = "failed"
+            self._switch_stage("failed")
             self.stage_label = stage_label("failed")
             self.error = message
             self.progress["message"] = message
@@ -472,9 +548,9 @@ class CrawlJob:
     def _set_completed(self, result: dict[str, Any]) -> None:
         with self._lock:
             self.status = "completed"
-            self.stage = "completed"
+            self._switch_stage("completed")
             self.stage_label = stage_label("completed")
-            self.result = result
+            self.result = {**result, "stage_seconds": self.stage_seconds()}
             self.progress.update(
                 {
                     "current": 1,
@@ -500,7 +576,7 @@ class CrawlJob:
     def _set_cancelled(self, message: str = "任务已取消。") -> None:
         with self._lock:
             self.status = "cancelled"
-            self.stage = "cancelled"
+            self._switch_stage("cancelled")
             self.stage_label = stage_label("cancelled")
             self.progress["message"] = message
             self.updated_at = datetime.now()
@@ -510,85 +586,15 @@ class CrawlJob:
 
     def _crawler_log(self, message: str) -> None:
         self.check_cancelled()
-        info = self._parse_progress_message(str(message))
-        if info:
-            next_stage = str(info.get("stage") or self.stage)
-            if next_stage != self.stage:
-                self.set_stage(next_stage, message=str(info.get("stage_message") or stage_label(next_stage)))
-            self.update_progress(
-                current=info.get("current"),
-                total=info.get("total"),
-                percent=info.get("percent"),
-                message=str(info.get("message") or message),
-                stage=next_stage,
-            )
-        self.add_log(str(message), level=infer_log_level(str(message)), stage=str(info.get("stage") if info else self.stage))
+        self.add_log(str(message), level=infer_log_level(str(message)))
         self.check_cancelled()
 
-    def _parse_progress_message(self, message: str) -> dict[str, Any] | None:
-        if match := re.search(r"抓取第\s+(\d+)\s+页", message):
-            page = int(match.group(1))
-            return {
-                "stage": "crawl",
-                "current": page,
-                "total": self.cfg.max_pages,
-                "percent": min(96.0, (page / max(1, self.cfg.max_pages)) * 100),
-                "message": f"正在抓取第 {page} 页",
-            }
-        if match := re.search(r"第\s+(\d+)\s+页读取", message):
-            page = int(match.group(1))
-            return {
-                "stage": "crawl",
-                "current": page,
-                "total": self.cfg.max_pages,
-                "percent": min(98.0, (page / max(1, self.cfg.max_pages)) * 100),
-                "message": message,
-            }
-        if "已连续5页无时间窗口命中帖子" in message or "本页没有帖子数据" in message:
-            return {
-                "stage": "crawl",
-                "current": self.progress.get("current"),
-                "total": self.cfg.max_pages,
-                "percent": 100.0,
-                "message": message,
-            }
-        if "补全帖子正文" in message or message.startswith("正文校正"):
-            if match := re.search(r"(\d+)\/(\d+)", message):
-                current, total = int(match.group(1)), int(match.group(2))
-                return {
-                    "stage": "hydrate",
-                    "current": current,
-                    "total": max(1, total),
-                    "message": message,
-                }
-            return {"stage": "hydrate", "percent": 0.0, "message": message}
-        if (
-            "开始计算评分" in message
-            or "评分进度" in message
-            or "快速评分" in message
-            or "候选评论补全" in message
-            or "自动校准时间权重" in message
-        ):
-            if match := re.search(r"(\d+)\/(\d+)", message):
-                current, total = int(match.group(1)), int(match.group(2))
-                return {
-                    "stage": "score",
-                    "current": current,
-                    "total": max(1, total),
-                    "message": message,
-                }
-            return {"stage": "score", "message": message}
-        if match := re.search(r"下载图片(?:进度|失败)\s+(\d+)\/(\d+)", message):
-            current, total = int(match.group(1)), int(match.group(2))
-            return {
-                "stage": "images",
-                "current": current,
-                "total": max(1, total),
-                "message": message,
-            }
-        return None
+    def _stage_progress(self, stage, current, total, message, percent=None):
+        self.check_cancelled()
+        self.update_progress(current, total, 0 if not total and percent is None else percent, message, stage)
 
     def _append_event_unlocked(self, event: JobEvent) -> None:
+        self._revision += 1
         self.events.append(event)
         if len(self.events) > EVENT_LIMIT:
             self.events = self.events[-EVENT_LIMIT:]
@@ -603,6 +609,10 @@ class CrawlJob:
             active_index = -1
         rows: list[dict[str, Any]] = []
         for index, stage in enumerate(STAGE_ORDER):
+            if self.birthday_export and stage not in {"init", "export", "completed"}:
+                continue
+            if self.cfg.report_mode in {ACTIVITY_REPORT_MODE, "birthday"} and stage == "selection":
+                continue
             if self.status == "completed":
                 state = "done"
                 percent = 100.0
@@ -624,7 +634,7 @@ class CrawlJob:
             rows.append(
                 {
                     "id": stage,
-                    "label": stage_label(stage),
+                    "label": self._stage_label(stage),
                     "status": state,
                     "percent": percent,
                 }
@@ -633,47 +643,47 @@ class CrawlJob:
         return list(rows)
 
     def _run(self) -> None:
+        cache_store = None
+        reservations = ExitStack()
         try:
             self.set_stage("init", message="任务初始化")
             self.add_log("开始任务...", stage="init")
             self.add_log("计算方式：Python", stage="init")
+            if self.cfg.report_mode == "birthday":
+                self._run_birthday()
+                return
             self.output_dir.mkdir(parents=True, exist_ok=True)
+            if self.resume:
+                reservations.enter_context(reserve_runs(self.resume.source))
             run_dir = make_run_dir(self.output_dir)
+            reservations.enter_context(reserve_runs(run_dir))
             image_dir = run_dir / "images"
-            cache_store = CacheStore(run_dir)
+            cache_store = CacheStore(run_dir, shared_comments_dir=None if self.cfg.report_mode == ACTIVITY_REPORT_MODE else SHARED_COMMENT_CACHE_DIR)
             cache_store.init()
+            post_archive = PostArchiveStore(
+                SHARED_POST_ARCHIVE_DIR,
+                legacy_output_roots=[self.output_dir, Path(__file__).resolve().parents[1] / "output"],
+            )
             self._write_cache_stage(cache_store, "run_config", self._run_config_payload(run_dir), critical=True)
             if self.cfg.window_start and self.cfg.window_end:
                 self.add_log(
-                    "自定义日期区间："
-                    f"{self.cfg.window_start.strftime('%Y-%m-%d %H:%M')} -> "
+                    (
+                        "暑期活动统计区间："
+                        if self.cfg.report_mode == ACTIVITY_REPORT_MODE
+                        else "月刊统计区间："
+                        if self.cfg.report_mode == "monthly"
+                        else "自定义日期区间："
+                    )
+                    + f"{self.cfg.window_start.strftime('%Y-%m-%d %H:%M')} -> "
                     f"{self.cfg.window_end.strftime('%Y-%m-%d %H:%M')}",
                     stage="init",
                 )
 
             self.check_cancelled()
-            self.set_stage("crawl", message="开始翻页抓取超话帖子")
-            self.update_progress(current=0, total=self.cfg.max_pages, percent=0, message="准备抓取第一页", stage="crawl")
-            crawler = WeiboSuperTopicCrawler(
-                cookie=self.cfg.cookie,
-                progress_callback=self._crawler_log,
-                stage_callback=lambda stage, posts: self._write_cache_stage(cache_store, stage, posts),
-                comment_cache_reader=cache_store.read_comment_cache,
-                comment_cache_writer=cache_store.write_comment_cache,
-            )
-            posts_all = crawler.crawl(self.cfg)
-            self.super_topic_name = crawler.topic_name
-            self.report_title = crawler.report_title or build_report_title(self.super_topic_name, self.cfg.super_topic)
-            self._write_cache_stage(cache_store, "run_config", self._run_config_payload(run_dir), critical=True)
-            self.check_cancelled()
-            self._write_cache_stage(cache_store, "posts_scored", posts_all)
-            self.update_progress(
-                current=len(posts_all),
-                total=max(1, len(posts_all)),
-                percent=100,
-                message=f"抓取、正文补全与评分完成，共获取 {len(posts_all)} 条原始帖子",
-                stage="score",
-            )
+            if self.cfg.report_mode == ACTIVITY_REPORT_MODE:
+                self._run_activity(run_dir, cache_store, post_archive)
+                return
+            posts_all, crawl_warnings = self._collect_period(run_dir, cache_store, post_archive)
             active_period = analyze_active_period(posts_all)
             if int(active_period.get("valid_posts", 0) or 0) > 0:
                 h = int(active_period.get("top_hour", 0) or 0)
@@ -683,255 +693,379 @@ class CrawlJob:
                 rec = int(active_period.get("recommended_anchor_hour", s) or s)
                 self.add_log(f"活跃单小时高峰：{h:02d}:00-{h:02d}:59（{c}帖）", stage="score")
                 self.add_log(f"活跃两小时高峰：{s:02d}:00-{(s + 2) % 24:02d}:00（{c2}帖）", stage="score")
-                self.add_log(f"建议固定周统计时间：每周 {rec:02d}:00", level="warning", stage="score")
+                if self.cfg.report_mode == "weekly":
+                    self.add_log(f"建议固定周统计时间：每周 {rec:02d}:00", level="warning", stage="score")
 
-            candidates = select_weekly_posts(posts_all, limit=20)
-            if not candidates:
-                raise CrawlError("当前窗口内没有可用于周报的候选帖子。")
-            self._write_cache_stage(cache_store, "candidates", candidates)
-
-            target = min(15, len(candidates))
-            with self._lock:
-                self._candidate_posts = list(candidates)
-                self.candidates = [serialize_candidate(post, i) for i, post in enumerate(candidates)]
-                self.required_pick_count = target
-                self.status = "awaiting_selection"
-                self.stage = "selection"
-                self.last_work_stage = "selection"
-                self.stage_label = stage_label("selection")
-                self.progress.update(
-                    {
-                        "current": target,
-                        "total": len(candidates),
-                        "percent": 100.0,
-                        "message": f"已生成候选 {len(candidates)} 条，等待人工筛选",
-                    }
-                )
-                self._append_event_unlocked(
-                    JobEvent(
-                        type="selection",
-                        stage="selection",
-                        message=f"已生成候选 {len(candidates)} 条，等待人工筛选",
-                        level="success",
-                        current=target,
-                        total=len(candidates),
-                        percent=100.0,
-                        payload={"candidate_count": len(candidates), "required_pick_count": target},
-                    )
-                )
-                self.updated_at = datetime.now()
-            self.add_log(f"等待人工筛选：候选 {len(candidates)} 条，默认勾选前 {target} 条。", stage="selection")
-
-            while not self._selection_event.wait(0.5):
-                self.check_cancelled()
-            self.check_cancelled()
-            with self._lock:
-                if self.status == "cancelled":
-                    raise JobCancelled("任务已取消。")
-                selected_indexes = list(self.selected_indexes or [])
-
-            selected_posts = [candidates[i] for i in selected_indexes if 0 <= i < len(candidates)]
-            if not selected_posts:
-                raise CrawlError("没有可导出的入选帖子。")
-            self._write_cache_stage(cache_store, "selected_posts", selected_posts, critical=True)
-            self.add_log(f"人工筛选完成：最终导出 {len(selected_posts)} 条。", level="success", stage="selection")
-            self.check_cancelled()
-
-            expected_image_count = count_expected_images(selected_posts)
-            image_total = max(1, len(selected_posts))
-            self.set_stage("images", message="开始下载帖子图片和热评图片")
-            self.update_progress(current=0, total=image_total, percent=0, message="正在下载帖子/评论图片...", stage="images")
-            self.add_log("正在下载帖子/评论图片...", stage="images")
-            download_post_images(
-                posts=selected_posts,
-                image_dir=image_dir,
-                cookie=self.cfg.cookie,
-                progress_callback=self._crawler_log,
-                cancel_checker=self.check_cancelled,
-            )
-            self.check_cancelled()
-            downloaded_image_count = count_downloaded_images(selected_posts)
-            failed_image_count = max(0, expected_image_count - downloaded_image_count)
-            images_manifest = build_images_manifest(run_dir, selected_posts)
-            self._write_cache_stage(cache_store, "images_manifest", images_manifest)
-            self._write_cache_stage(cache_store, "selected_posts", selected_posts, critical=True)
-            self.update_progress(
-                current=image_total,
-                total=image_total,
-                percent=100,
-                message="图片下载阶段完成",
-                stage="images",
-            )
-
-            self.check_cancelled()
-            self.set_stage("export", message="开始生成导出文件")
-            export_total = 9
-            export_current = 0
-            self.update_progress(current=0, total=export_total, percent=0, message="正在准备导出文件", stage="export")
-            summary = build_summary(selected_posts)
-            all_posts_summary = build_summary(posts_all)
-            leaderboards = build_comment_leaderboards(posts_all, top_n=3)
-            community_stats = {
-                "schema_version": 1,
-                "summary": summary,
-                "all_posts_summary": all_posts_summary,
-                "leaderboards": leaderboards,
-                "active_period": active_period,
-            }
-            self._write_cache_stage(cache_store, "community_stats", community_stats)
-
-            xlsx_path = run_dir / "weibo_posts.xlsx"
-            csv_path = run_dir / "weibo_posts.csv"
-            txt_path = run_dir / "weibo_summary.txt"
-            report_docx_path = run_dir / "weekly_report.docx"
-            report_sum_docx_path = run_dir / "weekly_report_sum.docx"
-            report_md_path = run_dir / "weekly_report.md"
-            weibo_body_path = run_dir / "weibo_body.txt"
-
-            self.check_cancelled()
-            export_posts_xlsx(selected_posts, xlsx_path)
-            export_current += 1
-            self._mark_export_result("XLSX", xlsx_path, export_current, export_total)
-            self.check_cancelled()
-            export_posts_csv(selected_posts, csv_path)
-            export_current += 1
-            self._mark_export_result("CSV", csv_path, export_current, export_total)
-            self.check_cancelled()
-            write_summary_txt(
-                summary,
-                txt_path,
-                leaderboards=leaderboards,
-                active_period=active_period,
-                all_posts_summary=all_posts_summary,
-                carryover_hours=self.cfg.carryover_hours,
-            )
-            export_current += 1
-            self._mark_export_result("summary txt", txt_path, export_current, export_total)
-            self.check_cancelled()
-            report_docx_paths = export_weekly_report_docx(
-                selected_posts,
-                report_docx_path,
-                title=self.report_title,
-                leaderboards=leaderboards,
-                preselected=True,
-            )
-            export_current += 1
-            self._mark_export_result("DOCX", report_docx_path, export_current, export_total)
-            self.check_cancelled()
-            report_sum_docx = export_weekly_report_sum_docx(
-                selected_posts,
-                report_sum_docx_path,
-                title=self.report_title,
-                leaderboards=leaderboards,
-                preselected=True,
-            )
-            export_current += 1
-            self._mark_export_result("总 DOCX", report_sum_docx, export_current, export_total)
-            self.check_cancelled()
-            export_weekly_report_md(
-                selected_posts,
-                report_md_path,
-                title=self.report_title,
-                leaderboards=leaderboards,
-                preselected=True,
-            )
-            export_current += 1
-            self._mark_export_result("Markdown", report_md_path, export_current, export_total)
-
-            warnings = []
-            if failed_image_count:
-                warnings.append(f"约 {failed_image_count} 张图片未成功保存，可在导出目录中检查 images 文件夹。")
-            export_ctx = ExportContext(
-                run_dir=run_dir,
-                selected_posts=selected_posts,
-                all_posts=posts_all,
-                config=self._run_config_payload(run_dir) | {"candidate_count": len(candidates), "leaderboards": leaderboards},
-                stats=summary,
-                images_manifest=images_manifest,
-            )
-            files = {
-                "markdown": report_md_path,
-                "docx": report_docx_paths,
-                "docx_sum": report_sum_docx,
-                "xlsx": xlsx_path,
-                "csv": csv_path,
-                "summary": txt_path,
-                "weibo_body": None,
-                "images": image_dir,
-                "image_report_preview": None,
-                "image_report_pages": [],
-                "image_report_metadata": None,
-            }
-            files["weibo_body"] = export_weibo_body(export_ctx, weibo_body_path)
-            export_current += 1
-            self._mark_export_result("微博正文", files["weibo_body"], export_current, export_total)
-            self.check_cancelled()
-            image_report = export_image_report(export_ctx)
-            files["image_report_preview"] = image_report.preview
-            files["image_report_pages"] = image_report.pages
-            files["image_report_metadata"] = image_report.metadata
-            warnings.extend(image_report.warnings)
-            export_current += 1
-            self._mark_export_result("长图报告", image_report.preview, export_current, export_total)
-
-            self.add_log(f"抓取完成，共 {summary['total_posts']} 条帖子。", level="success", stage="export")
-            self.add_log(f"Excel 已保存：{xlsx_path}", level="success", stage="export")
-            self.add_log(f"CSV 已保存：{csv_path}", level="success", stage="export")
-            for path in report_docx_paths:
-                size_mb = path.stat().st_size / 1000 / 1000 if path.exists() else 0
-                self.add_log(f"DOCX 已保存：{path}（{size_mb:.2f} MB）", level="success", stage="export")
-            size_mb = report_sum_docx.stat().st_size / 1000 / 1000 if report_sum_docx.exists() else 0
-            self.add_log(f"总 DOCX 已保存：{report_sum_docx}（{size_mb:.2f} MB）", level="success", stage="export")
-            self.add_log(f"MD 已保存：{report_md_path}", level="success", stage="export")
-            self.add_log(f"汇总已保存：{txt_path}", level="success", stage="export")
-            self.add_log(f"微博正文已保存：{files['weibo_body']}", level="success", stage="export")
-            self.add_log(f"长图预览已保存：{image_report.preview}", level="success", stage="export")
-            for path in image_report.pages:
-                self.add_log(f"长图 JPG 已保存：{path}", level="success", stage="export")
-            if failed_image_count:
-                self.add_log(f"图片下载警告：约 {failed_image_count} 张图片未成功保存。", level="warning", stage="export")
-            for warning in image_report.warnings:
-                self.add_log(warning, level="warning", stage="export")
-            self.add_log(f"本次导出目录：{run_dir}", level="success", stage="export")
-
-            manifest = build_manifest(export_ctx, files, warnings=warnings, failed_images=failed_image_count)
-            manifest_path = write_manifest(run_dir, manifest)
-            try:
-                add_history_item_from_manifest(run_dir, manifest)
-            except Exception as err:
-                self.add_log(f"历史记录写入失败：{type(err).__name__}: {err}", level="warning", stage="export")
-            self._mark_export_result("manifest.json", manifest_path, export_total, export_total)
-            result = {
-                "total_posts": summary["total_posts"],
-                "run_dir": str(run_dir),
-                "image_dir": str(image_dir),
-                "xlsx": str(xlsx_path),
-                "csv": str(csv_path),
-                "docx": [str(path) for path in report_docx_paths],
-                "docx_sum": str(report_sum_docx),
-                "md": str(report_md_path),
-                "summary": str(txt_path),
-                "weibo_body": str(files["weibo_body"]),
-                "image_report_preview": str(image_report.preview),
-                "image_report_pages": [str(path) for path in image_report.pages],
-                "image_report_metadata": str(image_report.metadata),
-                "manifest_path": str(manifest_path),
-                "failed_image_count": failed_image_count,
-                "warnings": warnings,
-                "manifest": manifest,
-            }
-            self._set_completed(result)
+            selected_posts, boards, audit, candidate_count = self._review_period(cache_store, posts_all)
+            images_manifest = self._collect_media(cache_store, run_dir, image_dir, selected_posts)
+            self._publish_period(cache_store, posts_all, selected_posts, boards, audit, candidate_count,
+                                 images_manifest, active_period, crawl_warnings)
         except JobCancelled as err:
             self.add_log(str(err), level="warning", stage="cancelled")
             self._set_cancelled(str(err))
-        except CrawlError as err:
-            self.add_log(f"任务失败：{err}", level="error", stage="failed")
-            self._set_failed(str(err))
         except Exception as err:
-            message = f"{type(err).__name__}: {err}"
-            friendly = f"任务执行失败：{message}"
+            if cache_store is not None:
+                self._write_cache_stage(cache_store, "run_failure", failure_diagnostic(err, self.last_work_stage) | {"stage_seconds": self.stage_seconds()})
+            message = str(err) if isinstance(err, CrawlError) else f"{type(err).__name__}: {err}"
             self.add_log(f"任务失败：{message}", level="error", stage="failed")
-            self._set_failed(friendly)
+            self._set_failed(message if isinstance(err, CrawlError) else f"任务执行失败：{message}")
+        finally:
+            reservations.close()
+
+    def _finish_crawl(self, crawler, cache_store):
+        crawler.session.close()
+        timings = getattr(crawler, "page_timings", None)
+        if isinstance(timings, list) and timings:
+            self._write_cache_stage(cache_store, "page_timings", timings)
+
+    def _collect_period(self, run_dir, cache_store, post_archive):
+        self.set_stage("crawl", message="读取历史检查点" if self.resume else "开始翻页抓取超话帖子")
+        self.update_progress(current=0, total=self.cfg.max_pages, percent=0,
+                             message="正在恢复历史数据" if self.resume else "准备抓取第一页", stage="crawl")
+
+        def cache_crawl_stage(stage: str, posts: list[dict]) -> None:
+            if stage == "posts_raw":
+                # Preserve the discovered title even if hydration or scoring is interrupted.
+                self.super_topic_name = crawler.topic_name
+                self.report_title = crawler.report_title
+                self._write_cache_stage(cache_store, "run_config", self._run_config_payload(run_dir))
+            # The final list is persisted once below, after crawl() returns.
+            if stage != "posts_scored":
+                self._write_cache_stage(cache_store, stage, posts)
+
+        crawler = WeiboSuperTopicCrawler(
+            cookie=self.cfg.cookie,
+            progress_callback=self._crawler_log,
+            stage_callback=cache_crawl_stage,
+            comment_cache_reader=cache_store.read_comment_cache,
+            comment_cache_writer=cache_store.write_comment_cache,
+            post_archive_reader=post_archive.load_posts,
+            post_archive_writer=post_archive.merge_posts,
+        )
+        crawler.cancel_checker = self.check_cancelled
+        crawler.stage_progress = self._stage_progress
+        try:
+            if self.resume:
+                self.add_log(f"从 {self.resume.source.name} 的 {self.resume.stage} 继续，另存为新任务。")
+                posts_all = self.resume.restore(crawler, self.cfg, cache_store)
+            else:
+                posts_all = crawler.crawl(self.cfg)
+        finally:
+            self._finish_crawl(crawler, cache_store)
+        crawl_warnings = list(crawler.warnings)
+        self.super_topic_name = crawler.topic_name
+        self.report_title = crawler.report_title or build_report_title(
+            self.super_topic_name,
+            self.cfg.super_topic,
+            self.cfg.report_mode,
+        )
+        self._write_cache_stage(cache_store, "run_config", self._run_config_payload(run_dir), critical=True)
+        self.check_cancelled()
+        self._write_cache_stage(cache_store, "posts_scored", posts_all)
+        self.update_progress(
+            current=len(posts_all),
+            total=max(1, len(posts_all)),
+            percent=100,
+            message=f"抓取、正文补全与评分完成，共获取 {len(posts_all)} 条原始帖子",
+            stage="score",
+        )
+        return posts_all, crawl_warnings
+
+    def _review_period(self, cache_store, posts_all):
+        candidate_limit, collection_count = report_selection_policy(self.cfg.report_mode)
+        candidates = select_weekly_posts(posts_all, limit=candidate_limit)
+        if not candidates:
+            report_name = "月刊" if self.cfg.report_mode == "monthly" else "周报"
+            raise CrawlError(f"当前窗口内没有可用于{report_name}的候选帖子。")
+        self._write_cache_stage(cache_store, "candidates", candidates)
+        audit = build_candidate_audit(posts_all, candidate_limit)
+        self._write_cache_stage(cache_store, "candidate_audit", audit)
+        self.add_log("逐帖候选原因已写入 cache/candidate_audit.json，可区分规则排除与排名未达候选线。", stage="selection")
+        target = min(collection_count, len(candidates))
+        boards = build_comment_leaderboards(posts_all, top_n=None)
+        comment_candidates = build_comment_review(posts_all, boards=boards)
+        self._write_cache_stage(cache_store, "comment_candidates", comment_candidates)
+        if self.resume:
+            self.saved_selection = self.resume.selections(candidates, comment_candidates)
+        with self._lock:
+            self.integrity = integrity(posts_all)
+            self.comment_candidates = comment_candidates
+            self._candidate_posts = list(candidates)
+            self.candidates = [serialize_candidate(post, i) for i, post in enumerate(candidates)]
+            self.required_pick_count = target
+            self.status = "awaiting_selection"
+            self._switch_stage("selection")
+            self.last_work_stage = "selection"
+            self.stage_label = stage_label("selection")
+            self.progress.update(
+                {
+                    "current": target,
+                    "total": len(candidates),
+                    "percent": 100.0,
+                    "message": f"已生成候选 {len(candidates)} 条，等待人工筛选",
+                }
+            )
+            self._append_event_unlocked(
+                JobEvent(
+                    type="selection",
+                    stage="selection",
+                    message=f"已生成候选 {len(candidates)} 条，等待人工筛选",
+                    level="success",
+                    current=target,
+                    total=len(candidates),
+                    percent=100.0,
+                    payload={"candidate_count": len(candidates), "required_pick_count": target},
+                )
+            )
+            self.updated_at = datetime.now()
+        self.add_log(f"等待人工筛选：候选 {len(candidates)} 条，需勾选 {target} 条。", stage="selection")
+
+        while not self._selection_event.wait(0.5):
+            self.check_cancelled()
+        self.check_cancelled()
+        with self._lock:
+            if self.status == "cancelled":
+                raise JobCancelled("任务已取消。")
+            selected_indexes = list(self.selected_indexes or [])
+
+        default_indexes = list(range(min(target, len(candidates))))
+        selection_audit = {
+            "schema_version": 1,
+            "submitted_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "required_pick_count": target,
+            "candidate_count": len(candidates),
+            "default_indexes": default_indexes,
+            "selected_indexes": selected_indexes,
+            "removed_default_indexes": [index for index in default_indexes if index not in selected_indexes],
+            "added_indexes": [index for index in selected_indexes if index not in default_indexes],
+            "selected_posts": [
+                {
+                    "index": index,
+                    "post_id": str(candidates[index].get("post_id") or ""),
+                    "user_name": str(candidates[index].get("user_name") or ""),
+                    "score": float(candidates[index].get("score", 0.0) or 0.0),
+                }
+                for index in selected_indexes
+                if 0 <= index < len(candidates)
+            ],
+        }
+        self._write_cache_stage(cache_store, "selection_audit", selection_audit, critical=True)
+        if self.comment_selection is not None:
+            self._write_cache_stage(cache_store, "comment_selection", {
+                "schema_version": 1, "selected": self.comment_selection,
+                "submitted_at": selection_audit["submitted_at"],
+            }, critical=True)
+        if selection_audit["removed_default_indexes"] or selection_audit["added_indexes"]:
+            self.add_log(
+                "人工选择与默认前排不同："
+                f"取消 {selection_audit['removed_default_indexes']}，"
+                f"补选 {selection_audit['added_indexes']}。",
+                stage="selection",
+            )
+
+        selected_posts = [candidates[i] for i in selected_indexes if 0 <= i < len(candidates)]
+        if not selected_posts:
+            raise CrawlError("没有可导出的入选帖子。")
+        self._write_cache_stage(cache_store, "selected_posts", selected_posts, critical=True)
+        self.add_log(
+            f"人工筛选完成：最终导出 {len(selected_posts)} 条。",
+            level="success",
+            stage="selection",
+        )
+        self.check_cancelled()
+        return selected_posts, boards, audit, len(candidates)
+
+    def _collect_media(self, cache_store, run_dir, image_dir, selected_posts):
+        image_total = max(1, len(selected_posts))
+        self.set_stage("images", message="开始下载帖子图片和热评图片")
+        self.update_progress(current=0, total=image_total, percent=0, message="正在下载帖子/评论图片...", stage="images")
+        self.add_log("正在下载帖子/评论图片...", stage="images")
+        download_post_images(
+            posts=selected_posts,
+            image_dir=image_dir,
+            cookie=self.cfg.cookie,
+            progress_callback=self._crawler_log,
+            cancel_checker=self.check_cancelled, stage_progress=self._stage_progress,
+            reuse=self.resume.image_sources(selected_posts) if self.resume else None,
+            allow_download=not self.resume or not self.resume.targets or "images" in self.resume.targets,
+        )
+        self.check_cancelled()
+        images_manifest = build_images_manifest(run_dir, selected_posts)
+        self._write_cache_stage(cache_store, "images_manifest", images_manifest)
+        self._write_cache_stage(cache_store, "selected_posts", selected_posts, critical=True)
+        self.update_progress(
+            current=image_total,
+            total=image_total,
+            percent=100,
+            message="图片下载阶段完成",
+            stage="images",
+        )
+
+        self.check_cancelled()
+        return images_manifest
+
+    def _publish_period(self, cache_store, posts_all, selected_posts, boards, audit, candidate_count,
+                        images_manifest, active_period, crawl_warnings):
+        run_dir = cache_store.run_dir
+        failed_image_count = images_manifest["failed_count"]
+        self.set_stage("export", message="开始生成导出文件")
+        formats = normalize_export_types(self.cfg.report_exports)
+        export_total = work_units(formats)
+        self.update_progress(current=0, total=export_total, percent=0, message="正在准备导出文件", stage="export")
+        summary = build_summary(selected_posts)
+        all_posts_summary = build_summary(posts_all)
+        leaderboards = top_boards(boards)
+        leaderboards = apply_comment_selection(leaderboards, self.comment_selection)
+        community_stats = {
+            "schema_version": 1,
+            "summary": summary,
+            "all_posts_summary": all_posts_summary,
+            "leaderboards": leaderboards,
+            "active_period": active_period,
+            "warnings": list(crawl_warnings),
+            "activity": {
+                "enabled": False,
+                "all_entries_exported": False,
+                "post_count": 0,
+            },
+        }
+        self._write_cache_stage(cache_store, "community_stats", community_stats)
+
+        ctx = ExportContext(
+            run_dir=run_dir, selected_posts=selected_posts, all_posts=posts_all,
+            config=self._run_config_payload(run_dir) | {
+                "candidate_count": candidate_count, "leaderboards": leaderboards,
+                "eligible_count": sum(row["eligible"] for row in audit),
+            },
+            stats=summary, images_manifest=images_manifest, warnings=list(crawl_warnings),
+        )
+        if failed_image_count:
+            ctx.warnings.append(f"约 {failed_image_count} 张图片未成功保存，可在导出目录中检查 images 文件夹。")
+        files = generate_reports(ctx, formats, active_period=active_period, all_summary=all_posts_summary,
+                                 check=self.check_cancelled, progress=self._mark_export_result,
+                                 render=export_image_report)
+        self.add_log(f"抓取完成，共 {len(posts_all)} 条帖子，入选 {len(selected_posts)} 条。", level="success")
+        for warning in ctx.warnings:
+            self.add_log(warning, level="warning")
+        manifest = build_manifest(ctx, files, failed_images=failed_image_count)
+        _, archive = self._finish_report(run_dir, manifest, export_total)
+        try:
+            add_history_item_from_manifest(run_dir, manifest)
+        except Exception as err:
+            self.add_log(f"历史记录写入失败：{type(err).__name__}: {err}", level="warning", stage="export")
+        result = manifest_to_result(run_dir, manifest)
+        result["zip_path"] = str(archive or "")
+        self._set_completed(result)
+
+    def _run_birthday(self) -> None:
+        from modules.birthday import collect
+
+        self.check_cancelled()
+        if self.birthday_export:
+            with reserve_runs(self.output_dir):
+                self.set_stage("export", message="正在按入选清单导出生贺特辑")
+                with self._lock:
+                    self.status = "exporting"
+                result = self.birthday_export.publish(self.output_dir)
+        else:
+            folder = new_package(self.output_dir, self.cfg.window_start.year)
+            with reserve_runs(folder):
+                self.set_stage("crawl", message="开始采集生贺候选")
+                crawler = WeiboSuperTopicCrawler(cookie=self.cfg.cookie, progress_callback=self._crawler_log)
+                crawler.cancel_checker = self.check_cancelled
+                crawler.stage_progress = self._stage_progress
+                try:
+                    bundle = collect(crawler, self.cfg, folder, refresh=self.cfg.birthday_refresh,
+                                     candidate_mode="strict" if self.cfg.birthday_strict else "wide")
+                finally:
+                    self._finish_crawl(crawler, CacheStore(folder))
+                self.check_cancelled()
+                result = dict(
+                    report_mode="birthday", run_dir=str(folder), birthday_package=str(folder),
+                    birthday_review=str(folder / "birthday_review.html"), candidate_count=len(bundle["posts"]),
+                    total_posts=bundle["community_count"], zip_path=bundle["zip_path"],
+                    warnings=list(bundle["zip_warnings"]), failed_image_count=len(bundle["image_failures"]),
+                )
+                self.add_log(f"已生成 {len(bundle['posts'])} 条候选，请打开生贺审核页确认入选。")
+        for warning in result["warnings"]:
+            self.add_log(warning, level="warning")
+        self._set_completed(result)
+
+    def _run_activity(self, run_dir: Path, cache_store: CacheStore, archive: PostArchiveStore) -> None:
+        self.set_stage("crawl", message="暑期活动：发现参赛帖与全超话评论底稿")
+        crawler = WeiboSuperTopicCrawler(
+            cookie=self.cfg.cookie, progress_callback=self._crawler_log,
+            stage_callback=lambda stage, data: self._write_cache_stage(cache_store, stage, data),
+            comment_cache_reader=cache_store.read_comment_cache,
+            comment_cache_writer=cache_store.write_comment_cache,
+            post_archive_reader=archive.load_posts, post_archive_writer=archive.merge_posts,
+        )
+        crawler.cancel_checker = self.check_cancelled
+        crawler.stage_progress = self._stage_progress
+        try:
+            entries = crawler.crawl(self.cfg)
+        finally:
+            self._finish_crawl(crawler, cache_store)
+        self.super_topic_name, self.report_title = crawler.topic_name, crawler.report_title
+        self._write_cache_stage(cache_store, "run_config", self._run_config_payload(run_dir), critical=True)
+        self._write_cache_stage(cache_store, "selected_posts", entries, critical=True)
+        self._write_cache_stage(cache_store, "candidates", entries)
+        self.check_cancelled()
+        self.set_stage("images", message="归档全部参赛作品及评论图片")
+        for post in entries:
+            post["download_all_comment_images"] = True
+        image_dir = run_dir / "images"
+        image_dir.mkdir(parents=True, exist_ok=True)
+        download_post_images(entries, image_dir, self.cfg.cookie,
+                             progress_callback=self._crawler_log, cancel_checker=self.check_cancelled, stage_progress=self._stage_progress)
+        images = build_images_manifest(run_dir, entries)
+        self._write_cache_stage(cache_store, "images_manifest", images)
+        self._write_cache_stage(cache_store, "posts_scored", entries)
+        self._write_cache_stage(cache_store, "selected_posts", entries)
+        comments = list(getattr(crawler, "activity_comment_posts", []))
+        # Persist the image paths added after the final collection checkpoint.
+        self._write_cache_stage(cache_store, "activity_comment_posts", comments)
+        audit = {"coverage": getattr(crawler, "activity_coverage", {}), "sources": getattr(crawler, "activity_audit", [])}
+        boards = getattr(crawler, "activity_leaderboards", {})
+        warnings = list(crawler.warnings)
+        if images.get("failed_count"):
+            warnings.append(f"{images['failed_count']} 张参赛作品/评论图片未下载成功，原链接已保留。")
+        self._write_cache_stage(cache_store, "community_stats", {"leaderboards": boards, "warnings": warnings, "activity": audit})
+        self.check_cancelled()
+        self.set_stage("export", message="生成独立活动复核包和分区榜单")
+        files = export_activity_package(entries, run_dir, leaderboards=boards, warnings=warnings,
+            comment_posts=comments, audit=audit, review_candidates=getattr(crawler, "activity_review_candidates", []))
+        files["images"] = image_dir
+        ctx = ExportContext(run_dir=run_dir, selected_posts=entries, all_posts=entries,
+            config=self._run_config_payload(run_dir), stats={"total_posts": len(entries), **audit["coverage"]},
+            images_manifest=images, warnings=warnings, failed_images=images.get("failed", []))
+        manifest = build_manifest(ctx, files, warnings=[], failed_images=images.get("failed_count", 0))
+        manifest["activity_coverage"] = audit["coverage"]
+        self._mark_export_result("暑期活动复核包", files["activity_html"], 1, 3)
+        manifest_path, zip_path = self._finish_report(run_dir, manifest, 3)
+        warnings = list(manifest["warnings"])
+        try:
+            add_history_item_from_manifest(run_dir, manifest)
+        except Exception as err:
+            warnings.append(f"复核包已保存，但历史列表更新失败：{type(err).__name__}")
+        self._set_completed({"report_mode": "activity", "total_posts": len(entries), "run_dir": str(run_dir),
+            **{key: str(value) for key, value in files.items()}, "image_dir": str(image_dir),
+            "zip_path": str(zip_path or ""),
+            "manifest_path": str(manifest_path), "manifest": manifest, "warnings": warnings,
+            "failed_image_count": images.get("failed_count", 0), "activity_coverage": audit["coverage"]})
+
+    def _finish_report(self, run_dir: Path, manifest: dict, total: int) -> tuple[Path, Path | None]:
+        self.check_cancelled()
+        self.update_progress(current=total - 1, total=total, message="正在保存清单并生成 ZIP 压缩包", stage="export")
+        manifest["stage_seconds"] = self.stage_seconds()
+        path, archive = finish_report(run_dir, manifest)
+        self.add_event("result", "export", f"已生成 manifest.json: {path}", level="success",
+                       current=total - 1, total=total, payload={"label": "manifest.json", "path": str(path)})
+        if archive:
+            self._mark_export_result("ZIP 压缩包", archive, total, total)
+        else:
+            self.add_log(manifest["warnings"][-1], level="warning", stage="export")
+        return path, archive
 
     def _run_config_payload(self, run_dir: Path) -> dict[str, Any]:
         return sanitize_for_cache(
@@ -942,17 +1076,30 @@ class CrawlJob:
                 "super_topic": self.cfg.super_topic,
                 "super_topic_name": self.super_topic_name,
                 "report_title": self.report_title,
+                "report_mode": self.cfg.report_mode,
+                "report_month": self.cfg.report_month,
                 "super_topic_id": parse_super_topic_id(self.cfg.super_topic) or "",
                 "max_pages": self.cfg.max_pages,
                 "pause_seconds": self.cfg.pause_seconds,
                 "days_window": self.cfg.days_window,
                 "topic_comment_factor": self.cfg.topic_comment_factor,
+                "report_exports": sorted(normalize_export_types(self.cfg.report_exports)),
+                "score_weights_verified": not self.resume or self.resume.score_weights_verified,
+                "likes_weight": self.cfg.likes_weight,
+                "comment_weight": self.cfg.comment_weight,
+                "author_reply_weight": self.cfg.author_reply_weight,
+                "repost_weight": self.cfg.repost_weight,
                 "comment_page_limit": self.cfg.comment_page_limit,
                 "text_workers": self.cfg.text_workers,
                 "comment_workers": self.cfg.comment_workers,
                 "window_start": self.cfg.window_start.strftime("%Y-%m-%d %H:%M:%S") if self.cfg.window_start else "",
                 "window_end": self.cfg.window_end.strftime("%Y-%m-%d %H:%M:%S") if self.cfg.window_end else "",
                 "carryover_hours": self.cfg.carryover_hours,
+                "activity_tags": list(self.cfg.activity_tags or ()),
+                "activity_force_refresh": self.cfg.activity_force_refresh,
+                "activity_extra_urls": list(self.cfg.activity_extra_urls),
+                "recovery_source": self.resume.info() if self.resume else None,
+                "activity_pipeline_version": 2 if self.cfg.report_mode == ACTIVITY_REPORT_MODE else None,
             }
         )
 
@@ -982,6 +1129,7 @@ class CrawlJob:
 
     def _mark_export_result(self, label: str, path: Path, current: int, total: int) -> None:
         message = f"已生成 {label}: {path}"
+        self.add_log(message, level="success", stage="export")
         self.update_progress(current=current, total=total, message=message, stage="export")
         self.add_event(
             "result",
@@ -1010,12 +1158,13 @@ def get_current_job() -> CrawlJob | None:
         return _current_job
 
 
-def create_job(cfg: CrawlConfig, output_dir: Path) -> CrawlJob:
+def create_job(cfg: CrawlConfig, output_dir: Path, *, resume: ResumePlan | None = None,
+               birthday_export: BirthdayExport | None = None) -> CrawlJob:
     global _current_job
     with _job_lock:
         if _current_job and _current_job.status in ACTIVE_STATUSES:
             raise RuntimeError("已有任务正在运行，请等待完成后再开始新的任务。")
-        _current_job = CrawlJob(cfg, output_dir)
+        _current_job = CrawlJob(cfg, output_dir, resume=resume, birthday_export=birthday_export)
         _current_job.start()
         return _current_job
 

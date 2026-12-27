@@ -68,10 +68,6 @@ body::after {
     radial-gradient(circle at 50% 0, rgba(255, 255, 255, 0.14), transparent 44%);
 }
 
-body.help-modal-open {
-  overflow: hidden;
-}
-
 .particle-layer {
   position: fixed;
   inset: 0;

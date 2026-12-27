@@ -35,7 +35,10 @@ def load_fixture(name: str) -> Any:
 @contextmanager
 def make_temp_run_dir() -> Iterator[Path]:
     with tempfile.TemporaryDirectory() as tmp:
-        yield Path(tmp)
+        # Keep the run and its sibling ZIP in the same disposable directory.
+        run_dir = Path(tmp) / "20261215_123456"
+        run_dir.mkdir()
+        yield run_dir
 
 
 def write_cache_fixture(run_dir: Path) -> CacheStore:

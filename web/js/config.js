@@ -34,7 +34,7 @@ window.WeiboConfig = {
       formController.applyDefaults(defaults);
       themeController.apply(defaults.theme === "light" ? "light" : "dark");
       cookieController.setBrowser(defaults.cookie_browser || "edge", { silent: true });
-      cookieController.updateSummary();
+      cookieController.updateSummary({ restored: true });
       logsController.applyPosition(defaults.log_position);
       configReady = true;
       setSaveState("配置自动保存", "ready");

@@ -13,7 +13,7 @@ from modules.images.url_extract import (
     split_url_candidates,
     to_original_pic_url,
 )
-from modules.text_cleaning import clean_topic_tags, collapse_blank_lines, normalize_weibo_text
+from modules.text_cleaning import clean_topic_tags, collapse_blank_lines, normalize_weibo_text, strip_html_text
 from modules.weibo_url import to_absolute_url
 
 FM_VIEW_MARKER = "FM.view("
@@ -94,9 +94,15 @@ def parse_posts_from_html(html: str) -> list[dict]:
         author_id = _extract_author_id(item)
         publish_time = _extract_publish_time(item)
         post_url = _extract_post_url(item)
+        mblogid = _extract_mblogid(item, post_url)
         original_image_urls = _extract_original_image_urls(item)
-        content = clean_topic_tags(_remove_expand_hint_preserve(_extract_content(item)), preserve_newlines=True)
+        raw_content = _remove_expand_hint_preserve(_extract_content(item))
+        is_long_text = bool(_select_outer(item, "[action-type='fl_unfold']")) or any(
+            "展开全文" in node.get_text() or "展开原文" in node.get_text()
+            for node in _select_outer(item, "[node-type='feed_list_content']"))
+        content = clean_topic_tags(raw_content, preserve_newlines=True)
         has_video = _extract_has_video(item)
+        verified_pictures = not has_video or bool(_select_outer(item, "[action-type='feed_list_media_img']"))
         reposts = _extract_action_count(item, ["feed_list_forward", "fl_forward"])
         comments = _extract_action_count(item, ["feed_list_comment", "fl_comment"])
         likes = _extract_action_count(item, ["feed_list_like", "fl_like"])
@@ -104,6 +110,7 @@ def parse_posts_from_html(html: str) -> list[dict]:
         posts.append(
             {
                 "post_id": str(post_id),
+                "mblogid": mblogid,
                 "author_id": str(author_id),
                 "user_name": user_name,
                 "publish_time": publish_time,
@@ -113,6 +120,10 @@ def parse_posts_from_html(html: str) -> list[dict]:
                 "downloaded_image_count": 0,
                 "image_local_paths": "",
                 "content": content,
+                "raw_content": raw_content,
+                **({"image_media_version": 1, "attached_image_urls": original_image_urls,
+                    "standalone_image_count": len(original_image_urls)} if verified_pictures else {}),
+                "is_long_text": is_long_text,
                 "has_video": has_video,
                 "reposts": reposts,
                 "comments": comments,
@@ -126,6 +137,7 @@ def parse_posts_from_html(html: str) -> list[dict]:
                 "top_comment_3": "",
                 "top_comment_count": 0,
                 "engagement_total": reposts + comments + likes,
+                "crawl_sources": ["super_topic"],
             }
         )
     return posts
@@ -282,12 +294,12 @@ def _extract_content(item: Tag) -> str:
     texts: list[str] = []
     for selector in selectors:
         for node in _select_outer(item, selector):
-            text = collapse_blank_lines(node.get_text("\n", strip=True))
+            text = strip_html_text(str(node), preserve_newlines=True)
             if text:
                 texts.append(text)
     if not texts:
         return ""
-    return _remove_expand_hint(max(texts, key=len))
+    return _remove_expand_hint_preserve(max(texts, key=len))
 
 
 def _extract_has_video(item: Tag) -> bool:
@@ -313,10 +325,23 @@ def _extract_post_url(item: Tag) -> str:
     return to_absolute_url(href)
 
 
+def _extract_mblogid(item: Tag, post_url: str) -> str:
+    for key in ("mblogid", "data-mblogid"):
+        value = str(item.get(key) or "").strip()
+        if value:
+            return value
+    match = re.search(r"weibo\.com/(?:u/)?\d+/([^/?#]+)", str(post_url or ""), flags=re.I)
+    if match and not match.group(1).isdigit():
+        return match.group(1)
+    return ""
+
+
 def _extract_original_image_urls(item: Tag) -> list[str]:
     urls: list[str] = []
 
-    for node in _select_outer(item, ".WB_media_a[action-data], .WB_media_wrap[action-data]"):
+    # Generic mixed-media wrappers can include a video's cover URL.
+    wrappers = [] if _extract_has_video(item) else _select_outer(item, ".WB_media_a[action-data], .WB_media_wrap[action-data]")
+    for node in wrappers:
         action_data = str(node.get("action-data") or "")
         if "pic" not in action_data.lower():
             continue

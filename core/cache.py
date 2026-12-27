@@ -1,8 +1,13 @@
 from __future__ import annotations
 
 import json
-import os
 import re
+import time
+import threading
+from collections import defaultdict
+from typing import Callable
+from tempfile import NamedTemporaryFile
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +32,9 @@ STAGE_FILES = {
     "posts_hydrated": "posts_hydrated.json",
     "posts_scored": "posts_scored.json",
     "candidates": "candidates.json",
+    "selection_audit": "selection_audit.json",
+    "comment_candidates": "comment_candidates.json",
+    "comment_selection": "comment_selection.json",
     "selected_posts": "selected_posts.json",
     "community_stats": "community_stats.json",
     "images_manifest": "images_manifest.json",
@@ -56,10 +64,14 @@ def _is_sensitive_key(key: Any) -> bool:
 
 
 class CacheStore:
-    def __init__(self, run_dir: Path):
+    def __init__(self, run_dir: Path, shared_comments_dir: Path | None = None):
         self.run_dir = run_dir.resolve()
         self.cache_dir = self.run_dir / "cache"
         self.comments_dir = self.cache_dir / "comments"
+        self.shared_comments_dir = shared_comments_dir.resolve() if shared_comments_dir is not None else None
+
+        self._legacy_index: dict[str, list[Path]] | None = None
+        self._legacy_lock = threading.Lock()
 
     def init(self) -> None:
         self.cache_dir.mkdir(parents=True, exist_ok=True)
@@ -87,16 +99,74 @@ class CacheStore:
     def write_comment_cache(self, post_id: str, data: Any) -> Path:
         self.init()
         filename = _comment_filename(post_id)
-        return _atomic_write_json(self.comments_dir / filename, sanitize_for_cache(data))
+        clean = sanitize_for_cache(data)
+        target = _atomic_write_json(self.comments_dir / filename, clean)
+        if self.shared_comments_dir is not None:
+            _atomic_write_json(self.shared_comments_dir / filename, clean)
+        return target
 
-    def read_comment_cache(self, post_id: str) -> Any | None:
-        path = self.comments_dir / _comment_filename(post_id)
-        if not path.exists():
+    def read_comment_cache(self, post_id: str, *, accept: Callable[[dict], bool] | None = None) -> Any | None:
+        filename = _comment_filename(post_id)
+        local_path = self.comments_dir / filename
+        if local_path.exists():
+            data = _read_json_file(local_path)
+            if not isinstance(data, dict):
+                raise CacheError("评论缓存格式无效", "请删除损坏的评论缓存后重试。")
+            return data if accept is None or accept(data) else None
+
+        if self.shared_comments_dir is None:
             return None
-        data = _read_json_file(path)
-        if not isinstance(data, dict):
-            raise CacheError("评论缓存格式无效", "请删除损坏的评论缓存后重试。")
-        return data
+
+        shared_path = self.shared_comments_dir / filename
+        for path in self._external_comment_cache_paths(shared_path):
+            if not path.exists():
+                continue
+            try:
+                data = _read_json_file(path)
+            except CacheError:
+                continue
+            if not isinstance(data, dict):
+                continue
+            # Reject stale/partial data before creating a file in this run.
+            if accept is not None and not accept(data):
+                return None
+            clean = sanitize_for_cache(data)
+            _atomic_write_json(local_path, clean)
+            if path != shared_path:
+                _atomic_write_json(shared_path, clean)
+            return clean
+        return None
+
+    def _external_comment_cache_paths(self, shared_path: Path) -> Iterator[Path]:
+        yield shared_path
+        yield from self._legacy_comment_cache_paths(shared_path.name)
+
+    def _legacy_comment_cache_paths(self, filename: str) -> list[Path]:
+        # Per task, only on shared misses. Preserve newest-first lookup and
+        # resolve ties in directory enumeration order, as the old glob did.
+        with self._legacy_lock:
+            if self._legacy_index is None:
+                index = defaultdict(list)
+                for folder in self.run_dir.parent.glob("*/cache/comments"):
+                    if folder.resolve() == self.comments_dir.resolve():
+                        continue
+                    for file in folder.glob("post_*.json"):
+                        index[file.name].append(file)
+                self._legacy_index = dict(index)
+        candidates = []
+        for path in self._legacy_index.get(filename, ()):
+            try:
+                candidates.append((path.stat().st_mtime_ns, path))
+            except OSError:
+                continue
+        candidates.sort(key=lambda pair: pair[0], reverse=True)
+        return [p for _, p in candidates]
+
+    def availability(self) -> dict[str, Any]:
+        """Summary only. Do not walk comments or read the manifest twice."""
+        has_cache = self.cache_dir.is_dir()
+        ok, missing = self.has_required_for_reexport() if has_cache else (False, ["cache/"])
+        return {"has_cache": has_cache, "can_reexport": ok, "missing": missing}
 
     def has_required_for_reexport(self) -> tuple[bool, list[str]]:
         missing = [STAGE_FILES[name] for name in REEXPORT_REQUIRED if not (self.cache_dir / STAGE_FILES[name]).exists()]
@@ -112,7 +182,10 @@ class CacheStore:
         }
         comments_count = 0
         if self.comments_dir.exists():
-            comments_count = len(list(self.comments_dir.glob("*.json")))
+            # Avoid materializing every cache path just to count files.  Large
+            # comment caches are common, and this keeps the status endpoint's
+            # memory use bounded while preserving the same result.
+            comments_count = sum(1 for _ in self.comments_dir.glob("*.json"))
         can_reexport, missing = self.has_required_for_reexport() if has_cache else (False, ["cache/"])
         manifest = None
         manifest_path = self.run_dir / "manifest.json"
@@ -145,12 +218,24 @@ def write_manifest_json(run_dir: Path, manifest: dict[str, Any]) -> Path:
 
 def _atomic_write_json(path: Path, data: Any) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp = None
     try:
-        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2, default=str) + "\n", encoding="utf-8")
-        tmp.replace(path)
+        with NamedTemporaryFile(
+            mode="w", dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", encoding="utf-8", delete=False
+        ) as stream:
+            tmp = Path(stream.name)
+            stream.write(json.dumps(data, ensure_ascii=False, indent=2, default=str) + "\n")
+        for attempt in range(4):
+            try:
+                tmp.replace(path)
+                tmp = None
+                break
+            except PermissionError:
+                if attempt == 3:
+                    raise
+                time.sleep(0.05 * 2**attempt)
     finally:
-        if tmp.exists():
+        if tmp is not None:
             tmp.unlink(missing_ok=True)
     return path
 

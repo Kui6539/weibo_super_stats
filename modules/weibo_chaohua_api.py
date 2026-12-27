@@ -5,26 +5,62 @@ from collections.abc import Iterable
 from email.utils import parsedate_to_datetime
 from typing import Any
 
-from modules.images.url_extract import extract_status_image_urls
+from modules.images.media_policy import media_fields
+from modules.post_normalizer import post_identity_keys
 from modules.text_cleaning import clean_topic_tags, normalize_weibo_text, strip_html_text
 from modules.weibo_url import build_weibo_url
 
 CHAOHUA_API_URL = "https://weibo.com/ajax_proxy/chaohua/page"
+CHAOHUA_LATEST_FLOW_SUFFIX = "_-_feed"
+CHAOHUA_RECOMMEND_FLOW_SUFFIX = "_-_recommend"
 
 
-def initial_chaohua_params(topic_id: str) -> dict[str, str]:
-    return {"flowId": str(topic_id or "").strip()}
+def initial_chaohua_params(topic_id: str, flow: str = "feed") -> dict[str, str]:
+    return {"flowId": chaohua_flow_id(topic_id, flow)}
 
 
-def next_chaohua_params(topic_id: str, payload: dict[str, Any]) -> dict[str, Any] | None:
+def latest_chaohua_flow_id(topic_id: str) -> str:
+    """返回超话“最新”频道的 flowId，避免裸 ID 默认落到热门推荐流。"""
+    raw = str(topic_id or "").strip()
+    return f"{raw}{CHAOHUA_LATEST_FLOW_SUFFIX}" if raw else ""
+
+
+def recommend_chaohua_flow_id(topic_id: str) -> str:
+    raw = str(topic_id or "").strip()
+    return f"{raw}{CHAOHUA_RECOMMEND_FLOW_SUFFIX}" if raw else ""
+
+
+def chaohua_flow_id(topic_id: str, flow: str = "feed") -> str:
+    return recommend_chaohua_flow_id(topic_id) if str(flow).strip().lower() == "recommend" else latest_chaohua_flow_id(topic_id)
+
+
+def next_chaohua_params(topic_id: str, payload: dict[str, Any], flow: str = "feed") -> dict[str, Any] | None:
     params = ((payload.get("moreInfo") or {}).get("params") or {}) if isinstance(payload, dict) else {}
     if not isinstance(params, dict) or not params:
         return None
-    out: dict[str, Any] = {"flowId": str(topic_id or "").strip()}
+    # moreInfo.params 不包含频道 ID；翻页时必须继续显式传入“最新”频道，
+    # 否则微博会重新回到默认的热门推荐流。
+    out: dict[str, Any] = {"flowId": chaohua_flow_id(topic_id, flow)}
     for key, value in params.items():
-        if value is not None:
+        if str(key) != "flowId" and value is not None:
             out[str(key)] = value
     return out
+
+
+def is_latest_chaohua_flow(payload: dict[str, Any]) -> bool:
+    if not isinstance(payload, dict):
+        return False
+    page_data = payload.get("pageData")
+    if isinstance(page_data, dict):
+        flow_id = str(page_data.get("flowId") or "").strip()
+        if flow_id.endswith(CHAOHUA_LATEST_FLOW_SUFFIX):
+            return True
+    params = ((payload.get("moreInfo") or {}).get("params") or {})
+    if isinstance(params, dict):
+        page_common_ext = str(params.get("page_common_ext") or "")
+        if re.search(r"(?:^|\|)page:feed=\d+(?:\||$)", page_common_ext):
+            return True
+    return False
 
 
 def extract_chaohua_topic_name(payload: dict[str, Any]) -> str:
@@ -45,10 +81,10 @@ def parse_chaohua_posts_from_json(payload: dict[str, Any]) -> list[dict[str, Any
     seen: set[str] = set()
     for status in iter_chaohua_statuses(payload):
         post = parse_chaohua_status(status)
-        post_id = str(post.get("post_id") or "").strip()
-        if not post_id or post_id in seen:
+        keys = post_identity_keys(post)
+        if not keys or keys.intersection(seen):
             continue
-        seen.add(post_id)
+        seen.update(keys)
         posts.append(post)
     return posts
 
@@ -66,24 +102,29 @@ def parse_chaohua_status(status: dict[str, Any]) -> dict[str, Any]:
     user_name = normalize_weibo_text(str(user.get("screen_name") or ""))
     mblog_id = str(status.get("mblogid") or "").strip()
     content_html = str(status.get("text_raw") or status.get("longTextContent_raw") or status.get("text") or "")
-    content = clean_topic_tags(strip_html_text(content_html, preserve_newlines=True), preserve_newlines=True)
-    original_image_urls = extract_status_image_urls(status)
+    raw_content = strip_html_text(content_html, preserve_newlines=True)
+    content = clean_topic_tags(raw_content, preserve_newlines=True)
     reposts = _parse_count(status.get("reposts_count"))
     comments = _parse_count(status.get("comments_count"))
     likes = _parse_count(status.get("attitudes_count"))
+    super_topic_level, level_source = _extract_context_topic_level(status)
 
     return {
+        **media_fields(status),
         "post_id": post_id,
+        "mblogid": mblog_id,
         "author_id": author_id,
         "user_name": user_name,
         "publish_time": _format_created_at(status.get("created_at")),
         "post_url": build_weibo_url(mblog_id or post_id, author_id),
-        "original_image_urls": " | ".join(original_image_urls),
-        "image_count": len(original_image_urls),
         "downloaded_image_count": 0,
         "image_local_paths": "",
         "content": content,
+        "raw_content": raw_content,
+        "is_long_text": bool(status.get("isLongText")),
+        "text_length": _parse_count(status.get("textLength")),
         "has_video": _has_video(status),
+        "standalone_image_count": _standalone_image_count(status),
         "reposts": reposts,
         "comments": comments,
         "likes": likes,
@@ -96,7 +137,40 @@ def parse_chaohua_status(status: dict[str, Any]) -> dict[str, Any]:
         "top_comment_3": "",
         "top_comment_count": 0,
         "engagement_total": reposts + comments + likes,
+        "crawl_sources": ["super_topic"],
+        "super_topic_level": super_topic_level if super_topic_level is not None else "",
+        "super_topic_level_source": level_source,
+        "ai_image_signal": _has_ai_image_signal(status),
     }
+
+
+def _extract_context_topic_level(status: dict[str, Any]) -> tuple[int | None, str]:
+    candidates: list[tuple[str, str]] = []
+    user = status.get("user") if isinstance(status.get("user"), dict) else {}
+    for path, value in (
+        ("status.cardid", status.get("cardid")),
+        ("status.pic_bg_new", status.get("pic_bg_new")),
+        ("user.cardid", user.get("cardid")),
+    ):
+        candidates.append((path, str(value or "")))
+    for path, value in candidates:
+        match = re.search(r"topic_(100808[0-9a-f]+)_lv(\d+)", value, flags=re.I)
+        if match:
+            return int(match.group(2)), f"weibo:{path}"
+    return None, ""
+
+
+def _has_ai_image_signal(status: dict[str, Any]) -> bool:
+    for annotation in list(status.get("annotations") or []):
+        if not isinstance(annotation, dict):
+            continue
+        raw = str(annotation.get("super_exparams") or "")
+        if re.search(r'"(?:ai_tip|is_ai|ai_type)"\s*:\s*[1-9]', raw):
+            return True
+    for info in (status.get("pic_infos") or {}).values() if isinstance(status.get("pic_infos"), dict) else []:
+        if isinstance(info, dict) and any(str(info.get(key) or "") not in {"", "0", "false", "False"} for key in ("ai_tip", "is_ai", "ai_type")):
+            return True
+    return False
 
 
 def _walk_items(items: Any) -> Iterable[dict[str, Any]]:
@@ -153,10 +227,24 @@ def _has_video(status: dict[str, Any]) -> bool:
         page_type = str(page_info.get("type") or page_info.get("object_type") or "").lower()
         if "video" in page_type:
             return True
-        if isinstance(page_info.get("media_info"), dict):
+        media = page_info.get("media_info") or {}
+        if isinstance(media, dict) and any(media.get(k) for k in ("stream_url", "stream_url_hd", "mp4_sd_url", "mp4_hd_url")):
             return True
-    if isinstance(status.get("mix_media_info"), dict):
+    mix = status.get("mix_media_info") or {}
+    if isinstance(mix, dict) and any(str(item.get("type") or "").lower() in {"video", "2"}
+                                   for item in mix.get("items", []) if isinstance(item, dict)):
         return True
     if isinstance(status.get("page_info"), str) and "video" in status["page_info"].lower():
         return True
     return False
+
+
+def _standalone_image_count(status: dict[str, Any]) -> int:
+    """Count attached pictures, excluding video cover and external link images."""
+    direct = status.get("pic_ids") or status.get("pic_infos") or status.get("pics") or []
+    count = len(direct) if isinstance(direct, (list, dict)) else 0
+    mix = status.get("mix_media_info") or {}
+    if isinstance(mix, dict):
+        count = max(count, sum(str(item.get("type") or "").lower() in {"pic", "image", "1"}
+                               for item in mix.get("items", []) if isinstance(item, dict)))
+    return count

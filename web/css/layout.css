@@ -147,6 +147,7 @@
 
 @media (max-width: 980px) {
 .topbar {
+    position: relative;
     align-items: flex-start;
     grid-template-columns: 1fr;
     padding: 16px;
@@ -190,7 +191,6 @@
 
 .button-row button,
   .candidate-actions button,
-  .topbar-actions button,
   .button-row.end button,
   .cookie-quick-actions button,
   .cookie-action-buttons button,

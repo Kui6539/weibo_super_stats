@@ -2,8 +2,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import tempfile
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -14,6 +18,9 @@ import requests
 WEIBO_EMOTICON_INDEX_URL = "https://h5.sinaimg.cn/m/emoticon/all.json"
 WEIBO_EMOTICON_API_URL = "https://api.weibo.com/2/emotions.json?source=3818214747&type=face&language=cnname"
 EMOTICON_TOKEN_RE = re.compile(r"\[([^\[\]\r\n]{1,24})\]")
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_EMOTICON_CACHE_DIR = PROJECT_ROOT / "cache" / "weibo_emoticons"
+API_INDEX_TTL_SECONDS = 60 * 60
 
 
 def extract_weibo_emoticon_names(*texts: str) -> set[str]:
@@ -30,20 +37,19 @@ def ensure_weibo_emoticon_assets(
     target_dir: Path,
     *,
     names: set[str] | None = None,
-    download_all: bool = True,
+    download_all: bool = False,
+    cache_dir: Path | None = None,
     index_url: str = WEIBO_EMOTICON_INDEX_URL,
 ) -> tuple[dict[str, str], list[str]]:
-    target_dir.mkdir(parents=True, exist_ok=True)
-    warnings: list[str] = []
-    index, index_warnings = _load_or_fetch_index(target_dir / "index.json", index_url)
-    warnings.extend(index_warnings)
-    missing_names = {name for name in (names or set()) if name not in index}
-    if missing_names:
-        api_index, api_warnings = _fetch_api_index()
-        warnings.extend(api_warnings)
-        if api_index:
-            index.update(api_index)
-            _write_index(target_dir / "index.json", index)
+    """Prepare shared assets and return paths relative to the report preview.
+
+    ``target_dir`` is the legacy per-report emoticon directory. It is retained
+    to locate the preview directory, but no asset files are copied into it.
+    """
+    preview_dir = target_dir.parent
+    persistent_dir = cache_dir or DEFAULT_EMOTICON_CACHE_DIR
+    persistent_dir.mkdir(parents=True, exist_ok=True)
+    index, warnings = _load_or_fetch_index(persistent_dir / "index.json", index_url, names or set())
     if not index:
         return {}, warnings
 
@@ -52,7 +58,7 @@ def ensure_weibo_emoticon_assets(
         return {}, warnings
 
     assets: dict[str, str] = {}
-    pending: list[tuple[str, str, Path, str]] = []
+    pending: list[tuple[str, str, Path]] = []
     for name in sorted(requested):
         item = index.get(name)
         if not isinstance(item, dict):
@@ -61,56 +67,92 @@ def ensure_weibo_emoticon_assets(
         if not source:
             continue
         filename = _asset_filename(name, item, source)
-        path = target_dir / filename
-        rel_path = f"{target_dir.name}/{filename}"
+        path = persistent_dir / filename
         if path.exists() and path.stat().st_size > 0:
-            assets[name] = rel_path
+            assets[name] = _shared_asset_reference(path, preview_dir)
         else:
-            pending.append((name, source, path, rel_path))
+            pending.append((name, source, path))
 
     if pending:
         with ThreadPoolExecutor(max_workers=min(8, len(pending)), thread_name_prefix="weibo-emoticon") as executor:
             futures = {
-                executor.submit(_download_asset, name, source, path): (name, path, rel_path)
-                for name, source, path, rel_path in pending
+                executor.submit(_download_asset, name, source, path): (name, path)
+                for name, source, path in pending
             }
             for future in as_completed(futures):
-                name, path, rel_path = futures[future]
+                name, path = futures[future]
                 warning = future.result()
                 if warning:
                     warnings.append(warning)
                 if path.exists() and path.stat().st_size > 0:
-                    assets[name] = rel_path
+                    assets[name] = _shared_asset_reference(path, preview_dir)
     return assets, warnings
 
 
-def _load_or_fetch_index(index_path: Path, index_url: str) -> tuple[dict[str, dict[str, Any]], list[str]]:
-    warnings: list[str] = []
-    if index_path.exists():
-        try:
-            cached = json.loads(index_path.read_text(encoding="utf-8"))
-            if isinstance(cached, dict):
-                return {str(k): v for k, v in cached.items() if isinstance(v, dict)}, warnings
-        except Exception:
-            pass
+def _load_or_fetch_index(
+    index_path: Path, index_url: str, names: set[str]
+) -> tuple[dict[str, dict[str, Any]], list[str]]:
+    index, index_mtime, checked_at = _read_index(index_path)
+    if index:
+        if not names.difference(index) or 0 <= time.time() - checked_at < API_INDEX_TTL_SECONDS:
+            return index, []
+        api_index, api_warnings = _fetch_api_index()
+        if not api_warnings:
+            if api_index:
+                index.update(api_index)
+                _persist_index(index_path, index, api_warnings, api_checked=True)
+            else:
+                _record_api_check(index_path, index_mtime)
+        return index, api_warnings
 
-    index: dict[str, dict[str, Any]] = {}
+    # The two complete indexes are independent. Merge in API priority
+    # regardless of which endpoint answers first.
+    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="weibo-emoticon-index") as executor:
+        api_future = executor.submit(_fetch_api_index)
+        index, warnings = _fetch_h5_index(index_url)
+        api_index, api_warnings = api_future.result()
+    warnings.extend(api_warnings)
+    if api_warnings and names.difference(index):
+        api_index, api_warnings = _fetch_api_index()
+        warnings.extend(api_warnings)
+    index.update(api_index)
+    if index:
+        _persist_index(index_path, index, warnings, api_checked=not api_warnings)
+    return index, warnings
+
+
+def _read_index(index_path: Path) -> tuple[dict[str, dict[str, Any]], int, float]:
+    try:
+        with index_path.open(encoding="utf-8") as index_file:
+            cached = json.load(index_file)
+            index_mtime = os.fstat(index_file.fileno()).st_mtime_ns
+    except (OSError, ValueError):
+        return {}, 0, 0
+    if not isinstance(cached, dict):
+        return {}, 0, 0
+    index = {name: item for name, item in cached.items() if isinstance(item, dict)}
+    try:
+        check = json.loads(index_path.with_name("api_check.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return index, index_mtime, 0
+    # Keep the shared index compatible with older versions. A check only
+    # applies to the exact index snapshot that includes its API response.
+    if not isinstance(check, dict) or check.get("index_mtime_ns") != index_mtime:
+        return index, index_mtime, 0
+    checked_at = check.get("checked_at")
+    return index, index_mtime, float(checked_at) if isinstance(checked_at, (int, float)) else 0
+
+
+def _fetch_h5_index(index_url: str) -> tuple[dict[str, dict[str, Any]], list[str]]:
     try:
         resp = requests.get(index_url, headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
         resp.raise_for_status()
         payload = resp.json()
         if not isinstance(payload, dict):
             raise ValueError("index payload is not a JSON object")
-        index.update({str(k): v for k, v in payload.items() if isinstance(v, dict)})
+        return {str(k): v for k, v in payload.items() if isinstance(v, dict)}, []
     except Exception as err:
-        warnings.append(f"微博 H5 表情索引获取失败：{type(err).__name__}: {err}")
-
-    api_index, api_warnings = _fetch_api_index()
-    warnings.extend(api_warnings)
-    index.update(api_index)
-    if index:
-        _write_index(index_path, index)
-    return index, warnings
+        return {}, [f"微博 H5 表情索引获取失败：{type(err).__name__}: {err}"]
 
 
 def _fetch_api_index(api_url: str = WEIBO_EMOTICON_API_URL) -> tuple[dict[str, dict[str, Any]], list[str]]:
@@ -146,8 +188,40 @@ def _api_payload_to_index(payload: list[Any]) -> dict[str, dict[str, Any]]:
     return index
 
 
-def _write_index(index_path: Path, index: dict[str, dict[str, Any]]) -> None:
-    index_path.write_text(json.dumps(index, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+def _persist_index(
+    index_path: Path, index: dict[str, dict[str, Any]], warnings: list[str], *, api_checked: bool
+) -> None:
+    try:
+        index_mtime = _write_json_atomic(index_path, index)
+    except OSError as err:
+        warnings.append(f"微博表情索引缓存写入失败：{type(err).__name__}: {err}")
+        return
+    if api_checked:
+        _record_api_check(index_path, index_mtime)
+
+
+def _record_api_check(index_path: Path, index_mtime: int) -> None:
+    # The freshness information is optional. If it cannot be saved, later
+    # reports can still read the index and refresh it as before.
+    with suppress(OSError):
+        _write_json_atomic(
+            index_path.with_name("api_check.json"),
+            {"index_mtime_ns": index_mtime, "checked_at": time.time()},
+        )
+
+
+def _write_json_atomic(path: Path, payload: dict[str, Any]) -> int:
+    temp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as temp:
+            temp_path = Path(temp.name)
+            temp.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+        mtime = temp_path.stat().st_mtime_ns
+        temp_path.replace(path)
+        return mtime
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
 
 
 def _normalize_source(value: Any) -> str:
@@ -182,8 +256,16 @@ def _download_asset(name: str, source: str, path: Path) -> str:
         try:
             resp = requests.get(source, headers={"User-Agent": "Mozilla/5.0"}, timeout=10)
             resp.raise_for_status()
+            path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(resp.content)
             return ""
         except Exception as err:
             last_err = err
     return f"微博表情下载失败：[{name}] {type(last_err).__name__}: {last_err}"
+
+
+def _shared_asset_reference(source: Path, preview_dir: Path) -> str:
+    try:
+        return Path(os.path.relpath(source.resolve(), preview_dir.resolve())).as_posix()
+    except Exception:
+        return source.resolve().as_uri()

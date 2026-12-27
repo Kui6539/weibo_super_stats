@@ -17,7 +17,7 @@ class PresetsConfigTests(unittest.TestCase):
         config.CONFIG_PATH = self.old_path
         self.tmp.cleanup()
 
-    def test_version_2_flat_config_migrates_to_version_3(self) -> None:
+    def test_version_2_flat_config_migrates_to_current_version(self) -> None:
         migrated = config.migrate_config(
             {
                 "version": 2,
@@ -27,7 +27,7 @@ class PresetsConfigTests(unittest.TestCase):
             }
         )
         flat = config.flatten_active_config(migrated)
-        self.assertEqual(migrated["version"], 3)
+        self.assertEqual(migrated["version"], 4)
         self.assertEqual(flat["super_topic"], "100808abc")
         self.assertEqual(migrated["global"]["cookie"], "SUB=secret")
         self.assertNotIn("cookie", migrated["presets"]["default"])

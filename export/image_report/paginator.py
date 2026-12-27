@@ -13,6 +13,7 @@ COMMENT_GAP = 16
 HEIGHT_SAFETY_FACTOR = 1.22
 POST_IMAGE_WIDTH_RATIO = 0.88
 PLANNING_HEIGHT_HEADROOM = 0.96
+SOCIAL_PAGE_COUNTS = (3, 4, 6, 9)
 
 
 def paginate_posts(posts: list[PostBlock], config: ImageReportConfig) -> list[PageBlock]:
@@ -26,9 +27,10 @@ def paginate_posts(posts: list[PostBlock], config: ImageReportConfig) -> list[Pa
     natural_count = len(natural)
     min_pages = max(1, math.ceil(len(rows) / config.max_posts_per_page))
     max_pages = min(config.max_pages, len(rows))
+    page_counts = [count for count in SOCIAL_PAGE_COUNTS if min_pages <= count <= max_pages]
     best: tuple[float, list[PageBlock]] | None = None
 
-    for count in range(min_pages, max_pages + 1):
+    for count in page_counts:
         partition = _best_partition_for_count(rows, config, count)
         if not partition:
             continue
@@ -36,6 +38,18 @@ def paginate_posts(posts: list[PostBlock], config: ImageReportConfig) -> list[Pa
         if best is None or score < best[0]:
             best = (score, partition)
 
+    # 极端长内容可能无法同时满足高度规划和社交发图张数。此时保留
+    # 3/4/6/9 张硬约束，允许单页超出规划高度，由渲染阶段明确给出高度警告。
+    if best is None:
+        for count in page_counts:
+            partition = _best_partition_for_count(rows, config, count, allow_overflow=True)
+            if not partition:
+                continue
+            score = _score_partition(partition, config, natural_count)
+            if best is None or score < best[0]:
+                best = (score, partition)
+
+    # 少于 3 条帖子时无法生成 3 张非空长图，保留自然分页作为唯一例外。
     pages = best[1] if best else natural
     for index, page in enumerate(pages, start=1):
         page.number = index
@@ -73,6 +87,7 @@ def _best_partition_for_count(
     posts: list[PostBlock],
     config: ImageReportConfig,
     page_count: int,
+    allow_overflow: bool = False,
 ) -> list[PageBlock] | None:
     n = len(posts)
 
@@ -90,12 +105,16 @@ def _best_partition_for_count(
             page_posts = posts[start : start + take]
             height = _page_height(page_posts)
             overflow = max(0, height - _planning_max_height(config))
-            if overflow and take > 1:
+            if overflow and take > 1 and not allow_overflow:
                 continue
             rest = solve(start + take, pages_left - 1)
             if rest is None:
                 continue
             local_score = (overflow * overflow * 20) + height
+            if config.theme == "sunny":
+                # At a fixed page count the sum of heights is constant. Squared
+                # heights minimize the variance and avoid a very short first page.
+                local_score = overflow ** 2 * 36000 + height ** 2
             score = local_score + rest[0]
             sizes = (take, *rest[1])
             if best is None or score < best[0]:
@@ -171,18 +190,11 @@ def _score_partition(pages: list[PageBlock], config: ImageReportConfig, natural_
     balance = sum((height - avg) ** 2 for height in heights) / 900
     overflow = sum(max(0, height - _planning_max_height(config)) ** 2 for height in heights) * 40
     short = sum(max(0, avg * 0.48 - height) ** 2 for height in heights) / 1200
-    return _page_count_penalty(len(pages), natural_count, sum(len(page.posts) for page in pages)) + balance + overflow + short
+    return _page_count_penalty(len(pages), natural_count) + balance + overflow + short
 
 
-def _page_count_penalty(page_count: int, natural_count: int, post_count: int) -> float:
-    preferred = page_count in {3, 4, 6, 9}
-    if preferred:
-        base = 0
-    elif post_count <= 5 and page_count == natural_count:
-        base = 0
-    else:
-        base = 90000
-    return base + abs(page_count - natural_count) * 5200
+def _page_count_penalty(page_count: int, natural_count: int) -> float:
+    return abs(page_count - natural_count) * 5200
 
 
 def _page_height(posts: list[PostBlock]) -> int:

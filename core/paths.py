@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -48,9 +48,16 @@ def sanitize_filename(name: str) -> str:
 
 
 def make_run_dir(output_dir: Path) -> Path:
-    run_dir = output_dir / datetime.now().strftime("%Y%m%d_%H%M%S")
-    run_dir.mkdir(parents=True, exist_ok=True)
-    return run_dir
+    now = datetime.now()
+    # Concurrent launchers must never reuse a directory created in the same second.
+    for offset in range(60):
+        run_dir = output_dir / (now + timedelta(seconds=offset)).strftime("%Y%m%d_%H%M%S")
+        try:
+            run_dir.mkdir(parents=True, exist_ok=False)
+            return run_dir
+        except FileExistsError:
+            continue
+    raise FileExistsError("无法分配新的任务目录，请稍后重试。")
 
 
 def normalize_output_dir(value: Any) -> Path:

@@ -33,6 +33,7 @@ WebUI -> HTTP API -> CrawlJob -> crawler -> cache -> export -> manifest
 - `/api/history/remove`
 - `/api/history/cache-status`
 - `/api/history/reexport`
+- `POST /api/history/resume` 接收 `run_id`、当前 `cookie` 和可选 `repair` 数组（`text`、`comments`、`images`），返回新建任务，后续复用状态和选择接口。
 - `/api/presets`
 - `/api/presets/save`
 - `/api/presets/delete`
@@ -43,8 +44,17 @@ WebUI -> HTTP API -> CrawlJob -> crawler -> cache -> export -> manifest
 - `/api/output/cleanup`
 - `/api/report-preview`
 - `/api/open-result-dir`
+- `/api/activity/open-review`
+- `POST /api/report-theme` 保存受支持的长图样式，启动时由 `/api/defaults` 返回当前值。
+- `POST /api/birthday/packages` 列出可用的年度审核包。`POST /api/birthday/open-review` 打开选定包中的本地审核页。
+- `POST /api/birthday/export` 根据包和入选 ID 创建独立的导出任务。生贺采集沿用 `/api/start` 和 `/api/status`。
+
 
 ## core/
+
+- `core/resume.py` 读取周报或月刊历史检查点，按原时间窗口恢复数据和选择，保留来源。
+- `core/run_guard.py` 协调同一服务内对运行目录的使用与删除。
+- `core/quality.py` 汇总正文、评论和配图完整度。`core/formats.py` 统一导出格式和旧别名。
 
 - `core/config.py`：配置读写、迁移、预检查参数构造。
 - `core/job.py`：任务状态、结构化事件、人工筛选等待、取消信号。
@@ -59,6 +69,9 @@ WebUI -> HTTP API -> CrawlJob -> crawler -> cache -> export -> manifest
 - `core/output_cleanup.py`：output 统计、清理预览和确认删除。
 
 ## modules/
+
+- `modules/comments/cache_policy.py` 校验评论能否复用。`modules/comments/ranking.py` 一次聚合生成各榜单。
+- `modules/calibration.py` 实现时间权重校准。`modules/images/pipeline.py` 按帖子与原 URL 复用图片，按原次序回填结果。
 
 低风险、可测试的纯逻辑逐步迁入 `modules/`：
 
@@ -76,6 +89,8 @@ WebUI -> HTTP API -> CrawlJob -> crawler -> cache -> export -> manifest
 
 ## export/
 
+- `export/scheduler.py` 调度周报和月刊的导出。多格式时独立执行长图渲染，等待全部文件就绪后由调用方更新清单和 ZIP。
+
 导出和离线重新生成报告相关逻辑：
 
 - `export/context.py`：`ExportContext`。
@@ -84,12 +99,13 @@ WebUI -> HTTP API -> CrawlJob -> crawler -> cache -> export -> manifest
 - `export/summary_exporter.py`
 - `export/docx_exporter.py`
 - `export/excel_exporter.py`
-- `export/manifest.py`
+- `export/manifest.py` 的 `finish_report` 在报告、图片和缓存都写完后保存清单并调用自动打包。
+- `export/archive.py` 负责在输出目录旁生成 ZIP，复制当前预览用到的外部图片资源，保护手动归档。生贺分别传入候选包和成图包的文件列表。
 - `export/reexport.py`
 - `export/report_helpers.py`
 - `export/image_report/`：长图数据适配、分页、HTML 预览和 Playwright 截图导出。
 
-导出器只依赖本地数据和本地文件，不应访问微博网络。
+重新导出直接使用本地帖子和评论数据。长图渲染仍沿用已有的表情素材缓存，缺少的素材可能需要联网获取。
 
 ## web/
 
@@ -110,7 +126,7 @@ WebUI 使用静态 HTML/CSS/JS：
 - 超话抓取调度。
 - 长正文补全。
 - 评论请求调度。
-- 图片下载调度。
+- 通过 `download_post_images` 兼容入口调用独立图片下载模块。
 - 旧函数名兼容转发。
 
 已迁移出 `crawler.py` 的内容包括：评分、过滤、标题解析、HTML 帖子解析、评论榜单、图片 URL 提取、Markdown/CSV/summary/DOCX/XLSX 导出等。
@@ -136,6 +152,9 @@ cache/posts_raw.json
 cache/posts_hydrated.json
 cache/posts_scored.json
 cache/candidates.json
+cache/selection_audit.json
+cache/comment_candidates.json
+cache/comment_selection.json
 cache/selected_posts.json
 cache/community_stats.json
 cache/images_manifest.json

@@ -1,5 +1,50 @@
 /* Candidate selection cards and candidate controls. */
 
+.review-tabs {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin: 12px 18px;
+}
+.review-tabs button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 3px 7px;
+  min-width: 0;
+  padding: 10px 4px;
+  color: var(--text);
+  background: transparent;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  font-size: 14px;
+  line-height: 1.4;
+}
+.review-tabs button span { font-size: 12px; font-variant-numeric: tabular-nums; opacity: .8; }
+.review-tabs button[aria-pressed="true"] { background: var(--text); color: var(--bg); }
+.review-search {
+  width: calc(100% - 36px);
+  margin: 0 18px 2px;
+  padding: 10px 12px;
+  color: var(--text);
+  background: transparent;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.review-shortlist, .review-person { border: 1px solid var(--line); border-radius: 10px; padding: 16px; color: var(--text); }
+.review-shortlist { background: var(--panel, rgba(128,128,128,.08)); }
+.review-shortlist h3 { font-size: 16px; margin: 0 0 8px; }
+.review-person.selected { border-color: var(--link); }
+.review-winner { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 9px 0; border-top: 1px solid var(--soft-line); }
+.review-winner > span { overflow-wrap: anywhere; }
+.review-winner > div { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+.review-winner button { display: inline-grid; place-items: center; min-width: 32px; height: 32px; padding: 0 9px; }
+.review-samples blockquote { margin: 12px 0 0; padding: 8px 12px; border-left: 2px solid var(--link); white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; line-height: 1.6; }
+.review-samples a { display: block; margin-top: 6px; }
+.review-person a { color: var(--link); text-underline-offset: 3px; }
+.review-tabs[hidden], .review-search[hidden], .candidate-filterbar[hidden] { display: none; }
+
 .log-tools input,
 .log-tools select,
 .candidate-filterbar select {
@@ -30,14 +75,6 @@
   flex-wrap: wrap;
   gap: 10px;
   margin-bottom: 12px;
-}
-
-.candidate-list {
-  display: grid;
-  gap: 10px;
-  max-height: 620px;
-  overflow: auto;
-  padding-right: 2px;
 }
 
 .candidate {
@@ -195,10 +232,25 @@
 }
 
 .candidate-list {
-  padding: 18px;
+  max-height: 620px;
+  overflow: auto;
+  overflow-anchor: none;
+  padding: 14px 18px 18px;
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+
+@media (min-width: 981px) and (min-height: 600px) {
+  .candidate-panel {
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    margin-top: 0;
+  }
+  .candidate-panel > :not(.candidate-list) { flex-shrink: 0; }
+  .candidate-panel .candidate-list { min-height: 0; max-height: none; }
+  .candidate-panel .candidate-filterbar { position: static; padding-top: 0; }
 }
 
 @media (max-width: 980px) {
@@ -213,6 +265,11 @@
 }
 
 @media (max-width: 620px) {
+.review-tabs { gap: 5px; }
+.review-tabs button { font-size: 13px; flex-direction: column; }
+.review-winner { flex-wrap: wrap; }
+.review-winner > div { margin-inline-start: auto; }
+
 .candidate,
   .backend-log-line {
     grid-template-columns: 1fr;
